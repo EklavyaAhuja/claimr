@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { Animated, AccessibilityInfo } from 'react-native';
+import { Animated } from 'react-native';
 import { parseDateToMs } from './dealUtils';
 import { COLORS } from '../theme/theme';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from './motion';
-import { useAppClockSeconds, useAppClockMinutes } from '../services/appClock';
+import { useReduceMotion } from './motion';
+import { useAppClock } from '../services/appClock';
 
 export interface CountdownState {
   d: string;
@@ -157,29 +157,20 @@ export function useCountdown(
   startDate?: string | null,
   includeSeconds = true
 ): CountdownState {
-  const [isReduceMotion, setIsReduceMotion] = useState(false);
+  const isReduceMotion = useReduceMotion();
   const secondsOpacity = useRef(new Animated.Value(1)).current;
   const pulseAnimRef = useRef<Animated.CompositeAnimation | null>(null);
 
-  // Subscribe to shared clock tier (1s for seconds, 30s for minutes/hours)
-  const clockNowSeconds = useAppClockSeconds();
-  const clockNowMinutes = useAppClockMinutes();
-  const now = includeSeconds ? clockNowSeconds : clockNowMinutes;
+  // Subscribe only to the needed clock tier (1s when showing seconds, 30s otherwise)
+  const now = useAppClock(includeSeconds ? 'seconds' : 'minutes', true);
 
   const state = useMemo(() => {
     return computeCountdownState(endDate, startDate, now);
   }, [endDate, startDate, now]);
 
+  // Pulse animation for under 1 hour (only when seconds are actually shown)
   useEffect(() => {
-    checkIsReduceMotionEnabled().then((enabled) => {
-      setIsReduceMotion(enabled);
-    });
-    return subscribeToReduceMotion((enabled) => setIsReduceMotion(enabled));
-  }, []);
-
-  // Pulse animation for under 1 hour (seconds digit pulse)
-  useEffect(() => {
-    if (state.urgency === 'under1h' && !state.isExpired && !state.isInfinite && !isReduceMotion) {
+    if (includeSeconds && state.urgency === 'under1h' && !state.isExpired && !state.isInfinite && !isReduceMotion) {
       if (!pulseAnimRef.current) {
         pulseAnimRef.current = Animated.loop(
           Animated.sequence([
@@ -211,7 +202,7 @@ export function useCountdown(
         pulseAnimRef.current = null;
       }
     };
-  }, [state.urgency, state.isExpired, state.isInfinite, isReduceMotion, secondsOpacity]);
+  }, [includeSeconds, state.urgency, state.isExpired, state.isInfinite, isReduceMotion, secondsOpacity]);
 
   return {
     ...state,

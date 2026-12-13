@@ -257,6 +257,11 @@ export async function fetchImageFromUrl(url?: string, _title?: string, timeoutMs
         if (response.ok) {
           const html = await response.text();
 
+          const zoneMatch = html.match(/https%3A%2F%2Fimg\.itch\.zone[^&"']+/i) || html.match(/https:\/\/img\.itch\.zone[^"'\s<>]+/i);
+          if (zoneMatch) {
+            return decodeURIComponent(zoneMatch[0]);
+          }
+
           const ogMatch =
             html.match(/<meta\s+[^>]*property=["']og:image["']\s+content=["']([^"']+)["']/i) ||
             html.match(/<meta\s+[^>]*content=["']([^"']+)["']\s+property=["']og:image["']/i) ||

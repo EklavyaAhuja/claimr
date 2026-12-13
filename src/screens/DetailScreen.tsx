@@ -1,4 +1,5 @@
-import { resolveEpicMobileUrls } from '../services/EpicMobileHelper';
+import { resolveEpicMobileUrls, isEpicMobileDeal } from '../services/EpicMobileHelper';
+import { directUrlMap } from '../services/FreeToKeepService';
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   StyleSheet,
@@ -48,14 +49,16 @@ import {
   isDealExpired,
   formatDisplayDate,
   isBogusGiveawayDate,
+  cleanReviewScoreLabel,
 } from '../utils/dealUtils';
 import { searchSteamAppId, enrichSteamDeal, fetchSteamSpyPlaytime, fetchExactStoreReleaseDate, getStoreIdentifier, storeReleaseDateCache } from '../services/SteamGamesEnricher';
 import { extractEpicSlug } from '../services/EpicGamesEnricher';
 import { getEpicPromotionsCatalog } from '../services/EpicPromotionsService';
 import { fetchWithProxy } from '../services/redditService';
-import { useAppClockSeconds } from '../services/appClock';
+import { useAppClockMinutes } from '../services/appClock';
 import * as WebBrowser from 'expo-web-browser';
 import { PRIME_GAMING_CONFIG } from '../config/primeGaming';
+import { keyDropEnrichmentService } from '../services/KeyDropEnrichmentService';
 import GameArtwork from '../components/GameArtwork';
 import CountdownClock from '../components/CountdownClock';
 import StoreIcon, { storeShortName } from '../components/StoreIcon';
@@ -67,11 +70,8 @@ import Gate18PlusModal from '../components/Gate18PlusModal';
 import ZoomableImage from '../components/ZoomableImage';
 import NativeTrailerPlayer, { openTrailerWithFallback } from '../components/NativeTrailerPlayer';
 import { hapticFeedback } from '../utils/haptics';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 import { useCardPressScale } from '../components/UnifiedCards';
-import Svg, { Path } from 'react-native-svg';
-
-const AnimatedPath = Animated.createAnimatedComponent(Path);
 
 export function formatType(type?: string): string {
   const t = (type || 'full_game').toLowerCase();
@@ -84,10 +84,15 @@ export function formatType(type?: string): string {
 
 export function openExternalLink(url: string | undefined | null) {
   if (!url) return;
+  let target = url;
+  if (target.includes('freetokeep.gg/game/')) {
+    const direct = directUrlMap.get(target);
+    if (direct) target = direct;
+  }
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
     try {
       const link = document.createElement('a');
-      link.href = url;
+      link.href = target;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       document.body.appendChild(link);
@@ -95,13 +100,13 @@ export function openExternalLink(url: string | undefined | null) {
       document.body.removeChild(link);
       return;
     } catch {
-      window.open(url, '_blank', 'noopener,noreferrer');
+      window.open(target, '_blank', 'noopener,noreferrer');
       return;
     }
   }
 
-  WebBrowser.openBrowserAsync(url).catch(() => {
-    Linking.openURL(url).catch(() => {});
+  WebBrowser.openBrowserAsync(target).catch(() => {
+    Linking.openURL(target).catch(() => { });
   });
 }
 
@@ -110,13 +115,6 @@ import {
   hasValidPendingClaim,
   removePendingClaim,
 } from '../services/pendingClaimService';
-
-let ExpoVideoModule: any = null;
-try {
-  ExpoVideoModule = require('expo-video');
-} catch {
-  ExpoVideoModule = null;
-}
 
 // In-memory cache for game release dates fetched from stores by exact store ID / slug
 function getMetacriticColor(score: number): string {
@@ -134,6 +132,11 @@ interface DetailScreenProps {
 export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenProps) {
   const isBundleNotice = Boolean(deal.isBundleNotice || deal.id === 'prime-gaming-notice');
   const [storeVersion, setStoreVersion] = useState(0);
+  const [selectedPrimeGame, setSelectedPrimeGame] = useState<Deal | null>(null);
+  const primeGames = useMemo(
+    () => (isBundleNotice ? dealsStore.getPrimeGames() : []),
+    [isBundleNotice, storeVersion]
+  );
   const [isClaimed, setIsClaimed] = useState(() => (isBundleNotice ? false : dealsStore.isClaimed(deal.id)));
   const [descExpanded, setDescExpanded] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
@@ -151,7 +154,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     }
     return null;
   });
-  const [isReduceMotion, setIsReduceMotion] = useState(false);
+  const isReduceMotion = useReduceMotion();
   const [show18Warning, setShow18Warning] = useState(
     () => !isBundleNotice && deal.is18Plus && !dealsStore.is18PlusRevealed(deal.id) && !dealsStore.getAlwaysShow18Plus()
   );
@@ -161,6 +164,9 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   const [undoToastVisible, setUndoToastVisible] = useState(false);
   const undoTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [nativeTrailerVisible, setNativeTrailerVisible] = useState(false);
+  const hasLoadedTrailerRef = useRef<string | null>(null);
+  const hasLoadedScreenshotsRef = useRef<string | null>(null);
+  const hasLoadedSteamDataRef = useRef<string | null>(null);
 
   // Animations & Scroll state
   const scrollRef = useRef<any>(null);
@@ -170,25 +176,10 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   const borderFlashAnim = useRef(new Animated.Value(0)).current;
   const reanimatedScrollY = useSharedValue(0);
 
-  const [isHeroOffscreen, setIsHeroOffscreen] = useState(false);
-  const isHeroOffscreenRef = useRef(false);
-
-  const setHeroOffscreen = useCallback((offscreen: boolean) => {
-    if (isHeroOffscreenRef.current !== offscreen) {
-      isHeroOffscreenRef.current = offscreen;
-      setIsHeroOffscreen(offscreen);
-    }
-  }, []);
-
   const scrollHandler = useAnimatedScrollHandler({
     onScroll: (event) => {
       'worklet';
       reanimatedScrollY.value = event.contentOffset.y;
-      if (event.contentOffset.y >= 260) {
-        runOnJS(setHeroOffscreen)(true);
-      } else {
-        runOnJS(setHeroOffscreen)(false);
-      }
     },
   });
 
@@ -217,16 +208,8 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   const [webVideoMuted, setWebVideoMuted] = useState<boolean>(true);
   const [webTrailerUnavailable, setWebTrailerUnavailable] = useState<boolean>(false);
 
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setIsReduceMotion);
-    return subscribeToReduceMotion(setIsReduceMotion);
-  }, []);
-
-  // Below-fold content mounted immediately so descriptions, media & specs are never blank
-  const [heavyMounted, setHeavyMounted] = useState(true);
-
-  // Claim moment self-drawing checkmark (350ms stroke-dashoffset) & unclaim 180ms fade-swap
-  const checkmarkAnim = useRef(new Animated.Value(isClaimed ? 0 : 28)).current;
+  // Unclaim 180ms fade-swap (shared reduce-motion listener)
+  const heavyMounted = true;
   const unclaimFadeAnim = useRef(new Animated.Value(1)).current;
 
   // Hero image scroll parallax on UI thread (0.5x scroll capped at 150; pull down elastic stretch 1 + overscroll/600 max 1.25)
@@ -329,11 +312,15 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     if (isBundleNotice) return;
     setIsClaimed(dealsStore.isClaimed(deal.id));
     const unsub = dealsStore.subscribe(() => {
-      setIsClaimed(dealsStore.isClaimed(deal.id));
-      setStoreVersion((v) => v + 1);
+      const claimed = dealsStore.isClaimed(deal.id);
+      setIsClaimed((prev) => (prev !== claimed ? claimed : prev));
+      const current = dealsStore.getDealById(deal.id);
+      if (current && (current.isExpired !== deal.isExpired || current.isNotFoundAfterSync !== deal.isNotFoundAfterSync)) {
+        setStoreVersion((v) => v + 1);
+      }
     });
     return () => unsub();
-  }, [deal.id, isBundleNotice]);
+  }, [deal.id, deal.isExpired, deal.isNotFoundAfterSync, isBundleNotice]);
 
   // Read latest live version of deal from central store
   const currentDeal = useMemo(() => {
@@ -346,8 +333,16 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     if (fromActive) return fromActive;
     const fromVault = dealsStore.getVaultItems('All').find((d) => d.id === deal.id);
     if (fromVault) return fromVault;
+    const fromStore = dealsStore.getDealById(deal.id);
+    if (fromStore) return fromStore;
     return deal;
   }, [deal, storeVersion, isBundleNotice]);
+
+  // Trigger background key drop enrichment for key-based giveaways
+  useEffect(() => {
+    if (!currentDeal || isBundleNotice) return;
+    keyDropEnrichmentService.enrichDealLive(currentDeal).catch(() => { });
+  }, [currentDeal?.id, isBundleNotice]);
 
   // 2c & 2d: Pending claim prompt listener on foreground return and screen mount (gated on heavyMounted)
   useEffect(() => {
@@ -392,14 +387,17 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     };
   }, [currentDeal.id, isClaimed, isBundleNotice, heavyMounted]);
 
-  const epicMobileUrls = resolveEpicMobileUrls(
-    currentDeal.title,
-    currentDeal.url || currentDeal.giveawayUrl,
-    `${currentDeal.instructions || ''} ${currentDeal.description || ''}`,
-    currentDeal.platform
-  );
-  const androidUrl = currentDeal.androidUrl || epicMobileUrls?.androidUrl || null;
-  const iosUrl = currentDeal.iosUrl || epicMobileUrls?.iosUrl || null;
+  const isMobileEpic = isEpicMobileDeal(currentDeal);
+  const epicMobileUrls = isMobileEpic
+    ? resolveEpicMobileUrls(
+      currentDeal.title,
+      currentDeal.url || currentDeal.giveawayUrl,
+      `${currentDeal.instructions || ''} ${currentDeal.description || ''}`,
+      currentDeal.platform
+    )
+    : null;
+  const androidUrl = isMobileEpic ? (currentDeal.androidUrl || epicMobileUrls?.androidUrl || null) : null;
+  const iosUrl = isMobileEpic ? (currentDeal.iosUrl || epicMobileUrls?.iosUrl || null) : null;
 
   // Prime Gaming detection
   const isPrimeDeal = useMemo(() => {
@@ -416,7 +414,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   // Detect direct third-party giveaway links (Lenovo Legion, SteelSeries, Alienware, Gleam, etc.)
   const thirdPartyLink = useMemo(() => {
     const text = `${currentDeal.giveawayUrl || ''} ${currentDeal.url || ''} ${currentDeal.instructions || ''} ${currentDeal.description || ''}`;
-    const m = text.match(/(https?:\/\/(?:www\.)?(?:gaming\.lenovo\.com|lenovo\.com|steelseries\.com|alienwarearena\.com|gleam\.io|givee\.club|giveaway\.su|amdgaming\.com|keylol\.com|opquest\.com)[^\s\)\>\]'"]*)/i);
+    const m = text.match(/(https?:\/\/(?:www\.)?(?:gaming\.lenovo\.com|lenovo\.com|steelseries\.com|alienwarearena\.com|indiegala\.com|gleam\.io|givee\.club|giveaway\.su|amdgaming\.com|keylol\.com|opquest\.com)[^\s\)\>\]'"]*)/i);
     return m ? m[1].replace(/[.,;:)]+$/, '').trim() : null;
   }, [currentDeal]);
 
@@ -449,6 +447,15 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
 
   useEffect(() => {
     if (isBundleNotice || !heavyMounted) return;
+    const trailerKey = `${currentDeal.id}:${currentDeal.steamAppId || currentDeal.steamUrl || ''}`;
+    if (hasLoadedTrailerRef.current === trailerKey) return;
+    hasLoadedTrailerRef.current = trailerKey;
+
+    if (currentDeal.trailerUrl) {
+      setTrailer({ url: currentDeal.trailerUrl, thumbnail: currentDeal.trailerThumbnail });
+      return;
+    }
+
     let active = true;
     dealsStore.getTrailerForDeal(currentDeal).then((t) => {
       if (active && t) setTrailer(t);
@@ -457,7 +464,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     return () => {
       active = false;
     };
-  }, [currentDeal.id, currentDeal.title, isBundleNotice, heavyMounted]);
+  }, [currentDeal.id, currentDeal.steamAppId, currentDeal.steamUrl, currentDeal.trailerUrl, isBundleNotice, heavyMounted]);
 
   // Trusted Steam app ID: read strictly from a Steam URL on the deal or deal.steamAppId
   const trustedSteamAppId = useMemo(() => {
@@ -499,7 +506,11 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
 
   // On-demand Steam store resolution & live Steam review / rating enrichment
   useEffect(() => {
-    if (isBundleNotice) return;
+    if (isBundleNotice || !heavyMounted) return;
+    const steamDataKey = `${currentDeal.id}:${currentDeal.steamAppId || currentDeal.steamUrl || ''}`;
+    if (hasLoadedSteamDataRef.current === steamDataKey) return;
+    hasLoadedSteamDataRef.current = steamDataKey;
+
     let active = true;
 
     async function loadSteamData() {
@@ -564,9 +575,9 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
                 setPlaytimeFormatted(pt);
                 dealsStore.updateDeal(currentDeal.id, {
                   playtimeFormatted: pt,
-                });
+                }, false);
               }
-            }).catch(() => {});
+            }).catch(() => { });
           }
 
           if (steamData.releaseDate && trustedSteamAppId) {
@@ -596,7 +607,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
             genres: currentDeal.genres || steamData.genres,
             aboutGame: steamData.description ? cleanGameDescription(steamData.description) : currentDeal.aboutGame,
             steamDescription: steamData.description ? cleanGameDescription(steamData.description) : currentDeal.steamDescription,
-          });
+          }, false);
         }
       } catch (err) {
         console.warn('[DetailScreen] Live Steam enrichment failed:', err);
@@ -608,7 +619,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     return () => {
       active = false;
     };
-  }, [currentDeal.id, currentDeal.title, currentDeal.storeUrl, currentDeal.steamUrl, currentDeal.steamAppId, isBundleNotice, heavyMounted]);
+  }, [currentDeal.id, currentDeal.steamAppId, currentDeal.steamUrl, isBundleNotice, heavyMounted]);
 
   // Store release date fetch when detail opens (Steam, Epic, GOG exact ID match, cached, 3.5s timeout)
   useEffect(() => {
@@ -622,7 +633,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
           setRealReleaseDate(date);
           dealsStore.updateDeal(currentDeal.id, { releaseDate: date });
         }
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     return () => {
@@ -652,10 +663,24 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   // Load screenshots
   useEffect(() => {
     if (isBundleNotice || !heavyMounted) return;
-    let active = true;
     if (currentDeal.is18Plus && !dealsStore.is18PlusRevealed(currentDeal.id) && !dealsStore.getAlwaysShow18Plus()) {
       return;
     }
+    const shotsKey = `${currentDeal.id}:${currentDeal.steamAppId || currentDeal.steamUrl || ''}`;
+    if (hasLoadedScreenshotsRef.current === shotsKey) return;
+    hasLoadedScreenshotsRef.current = shotsKey;
+
+    if (
+      currentDeal.steamAppId &&
+      Array.isArray(currentDeal.screenshots) &&
+      currentDeal.screenshots.length > 0 &&
+      currentDeal.screenshots.some((s) => String(s.path_full || s.path_thumbnail || '').includes(`/apps/${currentDeal.steamAppId}/`))
+    ) {
+      setScreenshots(currentDeal.screenshots);
+      return;
+    }
+
+    let active = true;
 
     dealsStore.getScreenshotsForDeal(currentDeal).then((data) => {
       if (active && Array.isArray(data)) {
@@ -676,12 +701,10 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   }, [
     currentDeal.id,
     currentDeal.is18Plus,
-    currentDeal.platform,
-    currentDeal.title,
+    currentDeal.steamAppId,
     currentDeal.steamUrl,
-    currentDeal.storeUrl,
-    currentDeal.giveawayUrl,
-    currentDeal.url,
+    currentDeal.screenshots,
+    trustedSteamAppId,
     isBundleNotice,
     heavyMounted,
   ]);
@@ -703,10 +726,10 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     const nextItem = screenshots[selectedScreenshotIndex + 1];
     const prevItem = screenshots[selectedScreenshotIndex - 1];
     if (nextItem && nextItem.path_full) {
-      ExpoImage.prefetch(nextItem.path_full).catch(() => {});
+      ExpoImage.prefetch(nextItem.path_full).catch(() => { });
     }
     if (prevItem && prevItem.path_full) {
-      ExpoImage.prefetch(prevItem.path_full).catch(() => {});
+      ExpoImage.prefetch(prevItem.path_full).catch(() => { });
     }
   }, [selectedScreenshotIndex, screenshots]);
 
@@ -734,7 +757,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
         url: giveawayTargetUrl,
         title: currentDeal.title,
       });
-    } catch {}
+    } catch { }
   };
 
   const extractedCode = useMemo(() => {
@@ -807,15 +830,6 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     }
 
     if (!isReduceMotion) {
-      // Self-drawing SVG checkmark (350 ms)
-      checkmarkAnim.setValue(28);
-      Animated.timing(checkmarkAnim, {
-        toValue: 0,
-        duration: 350,
-        easing: Easing.bezier(0.22, 1, 0.36, 1),
-        useNativeDriver: false,
-      }).start();
-
       // "+$X saved" floats up 18px and fades over 600ms
       floatY.setValue(0);
       floatOpacity.setValue(1);
@@ -834,7 +848,6 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
         }),
       ]).start();
     } else {
-      checkmarkAnim.setValue(0);
       floatOpacity.setValue(0);
     }
   };
@@ -865,12 +878,16 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   const handleUnclaim = async () => {
     try {
       hapticFeedback.light();
+      const isStillActive = dealsStore.getActiveDeals().some((d) => d.id === currentDeal.id);
       if (isReduceMotion) {
         await dealsStore.unclaimDeal(currentDeal.id, currentDeal.title);
         setIsClaimed(false);
-        checkmarkAnim.setValue(28);
         setStoreVersion((v) => v + 1);
-        setUndoToastVisible(true);
+        if (!isStillActive) {
+          onClose();
+        } else {
+          setUndoToastVisible(true);
+        }
       } else {
         // Simple 180 ms fade-swap back to "Claim", no bounce
         Animated.timing(unclaimFadeAnim, {
@@ -881,15 +898,18 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
         }).start(async () => {
           await dealsStore.unclaimDeal(currentDeal.id, currentDeal.title);
           setIsClaimed(false);
-          checkmarkAnim.setValue(28);
           setStoreVersion((v) => v + 1);
-          Animated.timing(unclaimFadeAnim, {
-            toValue: 1,
-            duration: 90,
-            easing: Easing.linear,
-            useNativeDriver: true,
-          }).start();
-          setUndoToastVisible(true);
+          if (!isStillActive) {
+            onClose();
+          } else {
+            Animated.timing(unclaimFadeAnim, {
+              toValue: 1,
+              duration: 90,
+              easing: Easing.linear,
+              useNativeDriver: true,
+            }).start();
+            setUndoToastVisible(true);
+          }
         });
       }
       if (undoTimeoutRef.current) clearTimeout(undoTimeoutRef.current);
@@ -909,7 +929,6 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
       await dealsStore.claimDeal(currentDeal);
       hapticFeedback.success();
       setIsClaimed(true);
-      checkmarkAnim.setValue(0);
     } catch (e) {
       hapticFeedback.warning();
       console.warn('handleUndoUnclaim error:', e);
@@ -1065,14 +1084,23 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
 
   const hostInfo = getGiveawayHostName(currentDeal);
   const insets = useSafeAreaInsets();
-  const nowClock = useAppClockSeconds();
+  const isUpcomingPromo = Boolean(currentDeal.createdAt && typeof currentDeal.createdAt === 'number' && currentDeal.createdAt > Date.now());
+  const effectiveCountdownDate = isUpcomingPromo && typeof currentDeal.createdAt === 'number'
+    ? new Date(currentDeal.createdAt).toISOString()
+    : (currentDeal.expiresAt || currentDeal.endDate);
   const endMs = (currentDeal.expiresAt || currentDeal.endDate) ? parseDateToMs(currentDeal.expiresAt || currentDeal.endDate) : 0;
-  const isDealEnded = Boolean(currentDeal.isNotFoundAfterSync || isDealExpired(currentDeal) || (endMs > 0 && endMs <= nowClock));
+  // Only subscribe the 30s clock to the full DetailScreen if the deal is within 60 min of expiry
+  const needsLiveExpiryWatch = endMs > 0 && endMs - Date.now() < 60 * 60 * 1000;
+  const nowClock = useAppClockMinutes(needsLiveExpiryWatch);
+  const isDealEnded = Boolean(!isUpcomingPromo && (currentDeal.isNotFoundAfterSync || isDealExpired(currentDeal) || (endMs > 0 && endMs <= nowClock)));
 
   // Stat Strip conditions & ratings
   const effectiveSteamRating = steamMetrics?.ratingPercent ?? currentDeal.steamRatingPercent;
   const effectiveSteamReviews = steamMetrics?.reviewCount ?? currentDeal.steamReviewCount;
-  const effectiveReviewScore = steamMetrics?.reviewScore ?? currentDeal.reviewScore;
+  const effectiveReviewScore = cleanReviewScoreLabel(
+    steamMetrics?.reviewScore ?? currentDeal.reviewScore,
+    effectiveSteamRating
+  );
   const hasSteamRating = typeof effectiveSteamRating === 'number' && effectiveSteamRating > 0;
 
   // Stat Items: Metacritic score, Steam rating, Median playtime, People who claimed it
@@ -1158,6 +1186,39 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
     });
   }
 
+  if (typeof currentDeal.remainingKeys === 'number' && currentDeal.remainingKeys > 0) {
+    const sub = currentDeal.requiredArp
+      ? `${currentDeal.requiredArp} ARP required${currentDeal.requiredTier ? ` (${currentDeal.requiredTier})` : ''}`
+      : currentDeal.requiredTier;
+    statMetrics.push({
+      id: 'keys',
+      value: currentDeal.remainingKeys.toLocaleString(),
+      label: 'Keys Left',
+      color: '#F59E0B',
+      icon: 'key-outline',
+      glassText: (
+        <>
+          <Text style={styles.soloGlassHighlight}>{currentDeal.remainingKeys.toLocaleString()} keys</Text>
+          {sub ? ` · ${sub}` : ' remaining'}
+        </>
+      ),
+    });
+  } else if (currentDeal.requiredArp) {
+    statMetrics.push({
+      id: 'arp',
+      value: `${currentDeal.requiredArp} ARP`,
+      label: 'Requirement',
+      color: '#A855F7',
+      icon: 'flash-outline',
+      glassText: (
+        <>
+          <Text style={styles.soloGlassHighlight}>{currentDeal.requiredArp} ARP</Text>
+          {` requirement (${currentDeal.requiredTier || 'Arena Reward Points'})`}
+        </>
+      ),
+    });
+  }
+
   const statItems = statMetrics;
 
   // Two-column Spec Sheet Rows: developer, publisher, release date, giveaway start date, genres, platforms
@@ -1220,6 +1281,17 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
   const hasMedia = (trailer && trailer.url) || screenshots.length > 0;
   const screenWidth = Dimensions.get('window').width;
 
+  if (selectedPrimeGame) {
+    return (
+      <DetailScreen
+        key={selectedPrimeGame.id}
+        deal={selectedPrimeGame}
+        onClose={() => setSelectedPrimeGame(null)}
+        onClaimed={onClaimed}
+      />
+    );
+  }
+
   return (
     <View style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="#000000" translucent={true} />
@@ -1238,7 +1310,7 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
       <View pointerEvents="box-none" style={[styles.headerContainer, { top: insets.top, height: 56 }]}>
         {/* Floating buttons layer (visible when hero is at top) */}
         <Reanimated.View pointerEvents="box-none" style={[styles.floatingHeaderRow, floatingHeaderStyle]}>
-          <Pressable onPress={onClose} onPressIn={onClose} unstable_pressDelay={0} hitSlop={20} style={styles.touchTarget48} accessibilityRole="button" accessibilityLabel="Back">
+          <Pressable onPress={onClose} unstable_pressDelay={0} hitSlop={20} style={styles.touchTarget48} accessibilityRole="button" accessibilityLabel="Back">
             <Ionicons name="arrow-back" size={22} color="#EDEDEB" />
           </Pressable>
 
@@ -1255,8 +1327,8 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
         </Reanimated.View>
 
         {/* Opaque #000 sticky layer (fades in once hero scrolls out on UI thread; blocks content scrolling beneath) */}
-        <Reanimated.View style={[styles.stickyOpaqueBar, stickyHeaderStyle]}>
-          <Pressable onPress={onClose} onPressIn={onClose} unstable_pressDelay={0} hitSlop={20} style={styles.touchTarget48Transparent} accessibilityRole="button" accessibilityLabel="Back">
+        <Reanimated.View pointerEvents="box-none" style={[styles.stickyOpaqueBar, stickyHeaderStyle]}>
+          <Pressable onPress={onClose} unstable_pressDelay={0} hitSlop={20} style={styles.touchTarget48Transparent} accessibilityRole="button" accessibilityLabel="Back">
             <Ionicons name="arrow-back" size={22} color="#EDEDEB" />
           </Pressable>
 
@@ -1307,7 +1379,6 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
 
               <Pressable
                 onPress={onClose}
-                onPressIn={onClose}
                 unstable_pressDelay={0}
                 style={styles.endedBackBtn}
                 accessibilityRole="button"
@@ -1349,12 +1420,70 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
               <Text style={styles.bundleRuledValue}>Amazon Prime membership</Text>
             </View>
 
-            {/* Game list text */}
+            {/* Game cards available now */}
             <View style={styles.bundleGamesSection}>
-              <Text style={styles.bundleGamesPrompt}>
-                Some of the games available now: <Text style={styles.bundleGamesList}>{currentDeal.bundleGamesText || 'Free games'}</Text>
+              <Text style={styles.bundleGamesHeading}>
+                {primeGames.length > 0
+                  ? `AVAILABLE WITH PRIME (${primeGames.length})`
+                  : 'SOME OF THE GAMES AVAILABLE NOW'}
               </Text>
-              <Text style={styles.bundleFullPrompt}>Open Prime Gaming to see the full list.</Text>
+              {primeGames.length > 0 ? (
+                <View style={styles.primeCardsList}>
+                  {primeGames.map((g) => {
+                    const thumbUri = g.resolvedImage || g.image;
+                    const priceVal = g.originalPrice || g.worth;
+                    return (
+                      <Pressable
+                        key={g.id}
+                        onPress={() => {
+                          hapticFeedback.light();
+                          setSelectedPrimeGame(g);
+                        }}
+                        style={({ pressed }) => [
+                          styles.primeGameCard,
+                          pressed && { opacity: 0.78 },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`View ${g.title}`}
+                      >
+                        <View style={styles.primeGameThumbWrap}>
+                          <GameArtwork
+                            deal={g}
+                            uri={thumbUri}
+                            title={g.title}
+                            platform={g.platform}
+                            resizeMode="cover"
+                            style={StyleSheet.absoluteFill}
+                          />
+                        </View>
+                        <View style={styles.primeGameCardBody}>
+                          <Text numberOfLines={2} style={styles.primeGameCardTitle}>
+                            {cleanDisplayTitle(g.title)}
+                          </Text>
+                          <View style={styles.primeGameCardMeta}>
+                            <Text numberOfLines={1} style={styles.primeGameCardPrice}>
+                              {priceVal ? `${priceVal} · Included with Prime` : 'Included with Prime'}
+                            </Text>
+                            {g.timeLeft ? (
+                              <Text numberOfLines={1} style={styles.primeGameCardTime}>
+                                {g.timeLeft}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                        <Ionicons name="chevron-forward" size={16} color="#86868B" />
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : (
+                <>
+                  <Text style={styles.bundleGamesPrompt}>
+                    Some of the games available now: <Text style={styles.bundleGamesList}>{currentDeal.bundleGamesText || 'Free games'}</Text>
+                  </Text>
+                  <Text style={styles.bundleFullPrompt}>Open Prime Gaming to see the full list.</Text>
+                </>
+              )}
             </View>
           </View>
         ) : (
@@ -1403,8 +1532,8 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
                     {isPrimeDeal
                       ? 'PRIME GAMING'
                       : hostInfo.isTaskHost
-                      ? hostInfo.host.toUpperCase()
-                      : storeShortName(currentDeal.platform).toUpperCase()}
+                        ? hostInfo.host.toUpperCase()
+                        : storeShortName(currentDeal.platform).toUpperCase()}
                   </Text>
                 </View>
 
@@ -1453,10 +1582,12 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
             {/* Countdown: one row of large unboxed digits, thin progress line, digits turn orange under 24 hours */}
             {!isDealEnded && (
               <View style={styles.clockWrap}>
+                {isUpcomingPromo && (
+                  <Text style={styles.upcomingPromoNoticeText}>PROMOTION STARTS IN</Text>
+                )}
                 <CountdownClock
-                  key={`${currentDeal.id}_${currentDeal.expiresAt || currentDeal.endDate || 'permanent'}`}
-                  endDate={currentDeal.expiresAt || currentDeal.endDate}
-                  startDate={currentDeal.createdAt ? new Date(currentDeal.createdAt).toISOString() : undefined}
+                  key={`${currentDeal.id}_${effectiveCountdownDate}`}
+                  endDate={effectiveCountdownDate}
                   size="lg"
                 />
               </View>
@@ -1496,152 +1627,172 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
 
             {/* Below-fold content (Media, About, Instructions, Specifications) */}
             <View>
-                {/* Media Section: Horizontal strip of small thumbnails (Trailer first with play label, then screenshots) */}
-                {(trailer?.url || screenshots.length > 0) && (
-                  <View style={styles.mediaSectionWrap}>
-                    <Text style={[styles.sectionLabel, { paddingHorizontal: 20 }]}>Media</Text>
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      nestedScrollEnabled={true}
-                      contentContainerStyle={styles.mediaStripContent}
-                    >
-                      {/* Trailer Item First */}
-                      {trailer?.url ? (
-                        <Pressable
-                          onPress={handleOpenTrailer}
-                          style={styles.mediaThumbnailCard}
-                          accessibilityRole="button"
-                          accessibilityLabel="Play official trailer"
-                        >
-                          <ExpoImage
-                            source={{ uri: trailer.thumbnail || currentDeal.resolvedImage || currentDeal.image }}
-                            style={styles.mediaThumbnailImg}
-                            contentFit="cover"
-                            cachePolicy="memory-disk"
-                          />
-                          <LinearGradient
-                            colors={['transparent', 'rgba(0, 0, 0, 0.75)']}
-                            start={{ x: 0, y: 0.35 }}
-                            end={{ x: 0, y: 1 }}
-                            style={StyleSheet.absoluteFill}
-                          />
-                          <View style={styles.trailerPlayBadge}>
-                            <Ionicons name="play" size={10} color="#EDEDEB" style={{ marginRight: 4 }} />
-                            <Text style={styles.trailerPlayText}>Trailer</Text>
-                          </View>
-                        </Pressable>
-                      ) : null}
-
-                      {/* Every Screenshot */}
-                      {screenshots.map((s, idx) => (
-                        <Pressable
-                          key={`strip-thumb-${s.id || idx}`}
-                          onPress={() => {
-                            hapticFeedback.light();
-                            setSelectedScreenshotIndex(idx);
-                          }}
-                          style={styles.mediaThumbnailCard}
-                          accessibilityRole="imagebutton"
-                          accessibilityLabel={`View screenshot ${idx + 1}`}
-                        >
-                          <ExpoImage
-                            source={{ uri: s.path_thumbnail || s.path_full }}
-                            style={styles.mediaThumbnailImg}
-                            contentFit="cover"
-                            cachePolicy="memory-disk"
-                          />
-                        </Pressable>
-                      ))}
-                    </ScrollView>
-                  </View>
-                )}
-
-                {/* About / Description with Read More Toggle (Max 3 lines) */}
-                <View style={styles.sectionWrap}>
-                  <Text style={styles.sectionLabel}>About the game</Text>
-                  <Text
-                    numberOfLines={descExpanded ? undefined : 3}
-                    ellipsizeMode="tail"
-                    style={styles.descriptionText}
+              {/* Media Section: Horizontal strip of small thumbnails (Trailer first with play label, then screenshots) */}
+              {(trailer?.url || screenshots.length > 0) && (
+                <View style={styles.mediaSectionWrap}>
+                  <Text style={[styles.sectionLabel, { paddingHorizontal: 20 }]}>Media</Text>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    nestedScrollEnabled={true}
+                    contentContainerStyle={styles.mediaStripContent}
                   >
-                    {descriptionText}
-                  </Text>
-                  {isDescLong && (
-                    <Pressable
-                      onPress={() => setDescExpanded(!descExpanded)}
-                      hitSlop={8}
-                      style={styles.readMoreBtn}
-                      accessibilityRole="button"
-                      accessibilityLabel={descExpanded ? "Read less description" : "Read more description"}
-                    >
-                      <Text style={styles.readMoreText}>{descExpanded ? 'Read less ↑' : 'Read more ↓'}</Text>
-                    </Pressable>
-                  )}
-                </View>
-
-                {/* Claim Voucher / Code if available */}
-                {extractedCode && (
-                  <View style={styles.sectionWrap}>
-                    <View style={styles.detailsVoucherCard}>
-                      <View style={styles.claimCodeHeader}>
-                        <Text style={styles.claimCodeLabel}>Claim code / voucher</Text>
-                        <Text style={styles.claimCodeTapHint}>{copiedCode ? 'Copied' : 'Tap to copy'}</Text>
-                      </View>
+                    {/* Trailer Item First */}
+                    {trailer?.url ? (
                       <Pressable
-                        onPress={() => handleCopyCode(extractedCode)}
-                        style={styles.claimCodeBox}
+                        onPress={handleOpenTrailer}
+                        style={styles.mediaThumbnailCard}
                         accessibilityRole="button"
-                        accessibilityLabel={`Copy claim code ${extractedCode}`}
+                        accessibilityLabel="Play official trailer"
                       >
-                        <Text style={styles.claimCodeText} selectable={true}>{extractedCode}</Text>
-                        <View style={styles.claimCodeBadge}>
-                          <Ionicons
-                            name={copiedCode ? "checkmark" : "copy-outline"}
-                            size={13}
-                            color={copiedCode ? "#34C759" : "#EDEDEB"}
-                          />
-                          <Text style={[styles.claimCodeBadgeText, copiedCode && { color: "#34C759" }]}>
-                            {copiedCode ? 'Copied' : 'Copy'}
-                          </Text>
+                        <ExpoImage
+                          source={{ uri: trailer.thumbnail || currentDeal.resolvedImage || currentDeal.image }}
+                          style={styles.mediaThumbnailImg}
+                          contentFit="cover"
+                          cachePolicy="memory-disk"
+                        />
+                        <LinearGradient
+                          colors={['transparent', 'rgba(0, 0, 0, 0.75)']}
+                          start={{ x: 0, y: 0.35 }}
+                          end={{ x: 0, y: 1 }}
+                          style={StyleSheet.absoluteFill}
+                        />
+                        <View style={styles.trailerPlayBadge}>
+                          <Ionicons name="play" size={10} color="#EDEDEB" style={{ marginRight: 4 }} />
+                          <Text style={styles.trailerPlayText}>Trailer</Text>
                         </View>
                       </Pressable>
-                    </View>
-                  </View>
-                )}
+                    ) : null}
 
-                {/* Claim Instructions if available */}
-                {currentDeal.instructions && currentDeal.instructions.trim().length > 0 && (
-                  <View style={styles.sectionWrap}>
-                    <View style={styles.detailsInstructionsBlock}>
-                      <Text style={styles.detailsSubLabel}>How to claim</Text>
-                      <Text style={styles.instructionsText}>{currentDeal.instructions.trim()}</Text>
-                    </View>
-                  </View>
-                )}
+                    {/* Every Screenshot */}
+                    {screenshots.map((s, idx) => (
+                      <Pressable
+                        key={`strip-thumb-${s.id || idx}`}
+                        onPress={() => {
+                          hapticFeedback.light();
+                          setSelectedScreenshotIndex(idx);
+                        }}
+                        style={styles.mediaThumbnailCard}
+                        accessibilityRole="imagebutton"
+                        accessibilityLabel={`View screenshot ${idx + 1}`}
+                      >
+                        <ExpoImage
+                          source={{ uri: s.path_thumbnail || s.path_full }}
+                          style={styles.mediaThumbnailImg}
+                          contentFit="cover"
+                          cachePolicy="memory-disk"
+                        />
+                      </Pressable>
+                    ))}
+                  </ScrollView>
+                </View>
+              )}
 
-                {/* Two-column Spec Sheet (Permanently Visible) */}
-                {specRows.length > 0 && (
-                  <View style={styles.sectionWrap}>
-                    <Text style={styles.sectionLabel}>Specifications</Text>
-                    <View style={styles.specSheetList}>
-                      {specRows.map((row, idx) => (
-                        <View
-                          key={row.label}
-                          style={[
-                            styles.specSheetRow,
-                            idx === specRows.length - 1 && styles.specSheetRowLast,
-                          ]}
-                        >
-                          <Text style={styles.specSheetLabel}>{row.label}</Text>
-                          <Text numberOfLines={2} style={styles.specSheetValue}>
-                            {row.value}
+              {/* AI Quick Take */}
+              {currentDeal.quickTake && currentDeal.quickTake.trim().length > 0 && !/^(?:claim|grab|get|download)\b.*\bfree\b.*(?:limited\s*time|while\s*it\s*lasts|before\s*it\s*(?:expires|ends))?\.?$/i.test(currentDeal.quickTake.trim()) && (
+                <View style={styles.sectionWrap}>
+                  <View style={styles.quickTakeCard}>
+                    <Text style={styles.detailsSubLabel}>Quick take</Text>
+                    <Text style={styles.quickTakeText}>{currentDeal.quickTake.trim()}</Text>
+                  </View>
+                </View>
+              )}
+
+              {/* About / Description with Read More Toggle (Max 3 lines) */}
+              <View style={styles.sectionWrap}>
+                <Text style={styles.sectionLabel}>About the game</Text>
+                <Text
+                  numberOfLines={descExpanded ? undefined : 3}
+                  ellipsizeMode="tail"
+                  style={styles.descriptionText}
+                >
+                  {descriptionText}
+                </Text>
+                {isDescLong && (
+                  <Pressable
+                    onPress={() => setDescExpanded(!descExpanded)}
+                    hitSlop={8}
+                    style={styles.readMoreBtn}
+                    accessibilityRole="button"
+                    accessibilityLabel={descExpanded ? "Read less description" : "Read more description"}
+                  >
+                    <Text style={styles.readMoreText}>{descExpanded ? 'Read less ↑' : 'Read more ↓'}</Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {/* Claim Voucher / Code if available */}
+              {extractedCode && (
+                <View style={styles.sectionWrap}>
+                  <View style={styles.detailsVoucherCard}>
+                    <View style={styles.claimCodeHeader}>
+                      <Text style={styles.claimCodeLabel}>Claim code / voucher</Text>
+                      <Text style={styles.claimCodeTapHint}>{copiedCode ? 'Copied' : 'Tap to copy'}</Text>
+                    </View>
+                    <Pressable
+                      onPress={() => handleCopyCode(extractedCode)}
+                      style={styles.claimCodeBox}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Copy claim code ${extractedCode}`}
+                    >
+                      <Text style={styles.claimCodeText} selectable={true}>{extractedCode}</Text>
+                      <View style={styles.claimCodeBadge}>
+                        <Ionicons
+                          name={copiedCode ? "checkmark" : "copy-outline"}
+                          size={13}
+                          color={copiedCode ? "#34C759" : "#EDEDEB"}
+                        />
+                        <Text style={[styles.claimCodeBadgeText, copiedCode && { color: "#34C759" }]}>
+                          {copiedCode ? 'Copied' : 'Copy'}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+
+              {/* Claim Instructions (prioritize custom/admin notes, else concise AI claim steps, else raw instructions) */}
+              {((currentDeal.claimSteps && currentDeal.claimSteps.length > 0) || (currentDeal.instructions && currentDeal.instructions.trim().length > 0)) && (
+                <View style={styles.sectionWrap}>
+                  <View style={styles.detailsInstructionsBlock}>
+                    <Text style={styles.detailsSubLabel}>How to claim</Text>
+                    {currentDeal.claimSteps && currentDeal.claimSteps.length > 0 && !(currentDeal as any).isCustomAdmin ? (
+                      <View style={{ gap: 6, marginTop: 4 }}>
+                        {currentDeal.claimSteps.map((step, idx) => (
+                          <Text key={idx} style={styles.instructionsText}>
+                            {`${idx + 1}. ${step}`}
                           </Text>
-                        </View>
-                      ))}
-                    </View>
+                        ))}
+                      </View>
+                    ) : (
+                      <Text style={styles.instructionsText}>{(currentDeal.instructions || '').trim()}</Text>
+                    )}
                   </View>
-                )}
+                </View>
+              )}
+
+              {/* Two-column Spec Sheet (Permanently Visible) */}
+              {specRows.length > 0 && (
+                <View style={styles.sectionWrap}>
+                  <Text style={styles.sectionLabel}>Specifications</Text>
+                  <View style={styles.specSheetList}>
+                    {specRows.map((row, idx) => (
+                      <View
+                        key={row.label}
+                        style={[
+                          styles.specSheetRow,
+                          idx === specRows.length - 1 && styles.specSheetRowLast,
+                        ]}
+                      >
+                        <Text style={styles.specSheetLabel}>{row.label}</Text>
+                        <Text numberOfLines={2} style={styles.specSheetValue}>
+                          {row.value}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              )}
             </View>
           </>
         )}
@@ -1686,6 +1837,63 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
               </View>
             </Pressable>
           </Animated.View>
+        ) : isClaimed ? (
+          <Animated.View style={{ opacity: unclaimFadeAnim, transform: [{ scale: ctaBtnPress.scaleAnim }], width: '100%' }}>
+            {androidUrl && iosUrl ? (
+              <View style={{ flexDirection: 'row', gap: 12, width: '100%' }}>
+                <Pressable
+                  onPress={handleAndroidPress}
+                  style={[styles.ctaBtn, styles.ctaBtnUnclaimed, { flex: 1 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Claimed on Android"
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
+                    <Ionicons name="logo-android" size={16} color="#000000" style={{ marginRight: 6 }} />
+                    <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>Claimed (Android)</Text>
+                  </View>
+                </Pressable>
+                <Pressable
+                  onPress={handleIosPress}
+                  style={[styles.ctaBtn, styles.ctaBtnUnclaimed, { flex: 1 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Claimed on iOS"
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
+                    <Ionicons name="logo-apple" size={16} color="#000000" style={{ marginRight: 6 }} />
+                    <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>Claimed (iOS)</Text>
+                  </View>
+                </Pressable>
+              </View>
+            ) : (
+              <Pressable
+                onPress={handleDirectPress}
+                onLongPress={handleDirectPress}
+                delayLongPress={500}
+                onPressIn={ctaBtnPress.onPressIn}
+                onPressOut={ctaBtnPress.onPressOut}
+                style={[styles.ctaBtn, styles.ctaBtnUnclaimed]}
+                accessibilityRole="button"
+                accessibilityLabel="Claimed"
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
+                  <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>Claimed</Text>
+                </View>
+              </Pressable>
+            )}
+
+            {/* Secondary Action: Undo claim */}
+            <Pressable
+              onPress={handleUnclaim}
+              style={styles.manualClaimBtn}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Undo claim"
+            >
+              <Text style={styles.manualClaimText}>
+                Claimed · <Text style={styles.manualClaimUnderline}>Undo</Text>
+              </Text>
+            </Pressable>
+          </Animated.View>
         ) : androidUrl && iosUrl ? (
           <Animated.View style={{ flexDirection: 'row', gap: 12, width: '100%', opacity: unclaimFadeAnim }}>
             <Animated.View style={{ flex: 1, transform: [{ scale: ctaBtnPress.scaleAnim }] }}>
@@ -1697,18 +1905,14 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
                 onPressOut={ctaBtnPress.onPressOut}
                 style={[
                   styles.ctaBtn,
-                  isClaimed ? styles.ctaBtnClaimed : styles.ctaBtnUnclaimed,
+                  styles.ctaBtnUnclaimed,
                   { width: '100%' }
                 ]}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
-                  {isClaimed ? (
-                    <Ionicons name="checkmark" size={16} color="#A1A1A6" style={{ marginRight: 6 }} />
-                  ) : (
-                    <Ionicons name="logo-android" size={16} color="#000000" style={{ marginRight: 6 }} />
-                  )}
-                  <Text style={[styles.ctaBtnText, isClaimed ? styles.ctaBtnTextClaimed : styles.ctaBtnTextUnclaimed]}>
-                    {isClaimed ? 'Claimed (Android)' : 'Claim (Android) ↗'}
+                  <Ionicons name="logo-android" size={16} color="#000000" style={{ marginRight: 6 }} />
+                  <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>
+                    Claim (Android) ↗
                   </Text>
                 </View>
               </Pressable>
@@ -1723,19 +1927,14 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
                 onPressOut={ctaBtnPress.onPressOut}
                 style={[
                   styles.ctaBtn,
-                  isClaimed
-                    ? styles.ctaBtnClaimed
-                    : { width: '100%', backgroundColor: '#1C1C1E', borderWidth: 1, borderColor: '#3A3A3D' }
+                  styles.ctaBtnUnclaimed,
+                  { width: '100%' }
                 ]}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
-                  {isClaimed ? (
-                    <Ionicons name="checkmark" size={16} color="#A1A1A6" style={{ marginRight: 6 }} />
-                  ) : (
-                    <Ionicons name="logo-apple" size={16} color="#EDEDEB" style={{ marginRight: 6 }} />
-                  )}
-                  <Text style={[styles.ctaBtnText, { color: isClaimed ? '#A1A1A6' : '#EDEDEB' }]}>
-                    {isClaimed ? 'Claimed (iOS)' : 'Claim (iOS) ↗'}
+                  <Ionicons name="logo-apple" size={16} color="#000000" style={{ marginRight: 6 }} />
+                  <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>
+                    Claim (iOS) ↗
                   </Text>
                 </View>
               </Pressable>
@@ -1745,47 +1944,39 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
           <>
             <Animated.View style={{ opacity: unclaimFadeAnim, transform: [{ scale: ctaBtnPress.scaleAnim }], width: '100%' }}>
               <Pressable
-                onPress={isClaimed ? undefined : handleDirectPress}
-                onLongPress={isClaimed ? undefined : handleDirectPress}
+                onPress={handleDirectPress}
+                onLongPress={handleDirectPress}
                 delayLongPress={500}
-                onPressIn={isClaimed ? undefined : ctaBtnPress.onPressIn}
-                onPressOut={isClaimed ? undefined : ctaBtnPress.onPressOut}
-                disabled={isClaimed}
-                style={[styles.ctaBtn, isClaimed ? styles.ctaBtnClaimed : styles.ctaBtnUnclaimed]}
+                onPressIn={ctaBtnPress.onPressIn}
+                onPressOut={ctaBtnPress.onPressOut}
+                style={[styles.ctaBtn, styles.ctaBtnUnclaimed]}
                 accessibilityRole="button"
-                accessibilityLabel={isClaimed ? 'Claimed' : `Claim on ${currentDeal.platform || hostInfo.host || 'Store'}`}
+                accessibilityLabel={`Claim on ${currentDeal.platform || hostInfo.host || 'Store'}`}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
-                  {isClaimed && (
-                    <Ionicons name="checkmark" size={17} color="#A1A1A6" style={{ marginRight: 6 }} />
-                  )}
-                  <Text style={[styles.ctaBtnText, isClaimed ? styles.ctaBtnTextClaimed : styles.ctaBtnTextUnclaimed]}>
-                    {isClaimed
-                      ? 'Claimed'
+                  <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>
+                    {isUpcomingPromo
+                      ? `View on ${currentDeal.platform || 'Epic Games'} ↗`
                       : hostInfo.isTaskHost
-                      ? `Enter on ${hostInfo.host}`
-                      : isPrimeDeal
-                      ? 'Claim on Prime Gaming'
-                      : `Claim on ${currentDeal.platform || hostInfo.host || 'Store'}`}
+                        ? `Enter on ${hostInfo.host}`
+                        : isPrimeDeal
+                          ? 'Claim on Prime Gaming'
+                          : `Claim on ${currentDeal.platform || hostInfo.host || 'Store'}`}
                   </Text>
                 </View>
               </Pressable>
             </Animated.View>
 
-            {/* Secondary Action: Undo if claimed, Mark as claimed if unclaimed */}
+            {/* Secondary Action: Mark as claimed if unclaimed */}
             <Pressable
-              onPress={isClaimed ? handleUnclaim : executeClaim}
+              onPress={executeClaim}
               style={styles.manualClaimBtn}
               hitSlop={8}
               accessibilityRole="button"
-              accessibilityLabel={isClaimed ? 'Undo claim' : 'Mark as claimed'}
+              accessibilityLabel="Mark as claimed"
             >
               <Text style={styles.manualClaimText}>
-                {isClaimed ? (
-                  <>Claimed · <Text style={styles.manualClaimUnderline}>Undo</Text></>
-                ) : (
-                  <>Already claimed? <Text style={styles.manualClaimUnderline}>Mark as claimed</Text></>
-                )}
+                Already claimed? <Text style={styles.manualClaimUnderline}>Mark as claimed</Text>
               </Text>
             </Pressable>
           </>
@@ -1917,7 +2108,11 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
                 scrollEnabled={!isModalZoomed}
                 showsHorizontalScrollIndicator={false}
                 initialScrollIndex={selectedScreenshotIndex ?? 0}
-                onScrollToIndexFailed={() => {}}
+                initialNumToRender={1}
+                maxToRenderPerBatch={2}
+                windowSize={3}
+                removeClippedSubviews={Platform.OS === 'android'}
+                onScrollToIndexFailed={() => { }}
                 getItemLayout={(_, index) => ({
                   length: screenWidth,
                   offset: screenWidth * index,
@@ -2157,6 +2352,15 @@ const styles = StyleSheet.create({
   clockWrap: {
     paddingHorizontal: 20,
     marginTop: 24,
+  },
+  upcomingPromoNoticeText: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#F59E0B',
+    letterSpacing: 1.2,
+    textAlign: 'center',
+    marginBottom: 8,
   },
 
   // Borderless Stat Row (Metacritic, Median Playtime, Claimed)
@@ -2453,6 +2657,20 @@ const styles = StyleSheet.create({
     letterSpacing: 0.2,
     marginBottom: 8,
   },
+  quickTakeCard: {
+    backgroundColor: 'rgba(255, 255, 255, 0.03)',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  quickTakeText: {
+    fontFamily: FONTS.medium,
+    fontSize: 13.5,
+    lineHeight: 20,
+    color: '#EDEDEB',
+  },
   detailsInstructionsBlock: {
     backgroundColor: '#0D0E11',
     borderRadius: 12,
@@ -2627,7 +2845,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#EDEDEB',
     letterSpacing: 0.2,
-    
+
   },
   modalGalleryContainer: {
     flex: 1,
@@ -2835,6 +3053,61 @@ const styles = StyleSheet.create({
   },
   bundleGamesSection: {
     marginTop: 4,
+  },
+  bundleGamesHeading: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    color: '#86868B',
+    letterSpacing: 0.6,
+    marginBottom: 12,
+  },
+  primeCardsList: {
+    gap: 10,
+  },
+  primeGameCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#111317',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    padding: 10,
+  },
+  primeGameThumbWrap: {
+    width: 96,
+    height: 54,
+    borderRadius: 8,
+    overflow: 'hidden',
+    backgroundColor: '#1C1C1E',
+  },
+  primeGameCardBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  primeGameCardTitle: {
+    fontFamily: FONTS.bold,
+    fontSize: 14,
+    lineHeight: 19,
+    color: '#EDEDEB',
+    marginBottom: 3,
+  },
+  primeGameCardMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  primeGameCardPrice: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+    color: '#A1A1A6',
+    flexShrink: 1,
+  },
+  primeGameCardTime: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    color: '#86868B',
   },
   bundleGamesPrompt: {
     fontFamily: FONTS.regular,

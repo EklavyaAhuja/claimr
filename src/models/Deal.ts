@@ -10,6 +10,8 @@ export interface Deal {
   description?: string;        // Raw Reddit post selftext
   aboutGame?: string;          // Parsed game description from FGF_Info_Bot comment
   instructions?: string;       // Parsed giveaway instructions from FGF_Info_Bot comment
+  quickTake?: string;          // AI concise gameplay/deal summary
+  claimSteps?: string[];       // AI concise step-by-step claim instructions
   originalPrice?: string;
   currentPrice?: string;
   expiresAt?: string; // ISO 8601 Timestamp of expiry date/time
@@ -41,6 +43,7 @@ export interface Deal {
   isEntryRequired?: boolean;
   entrySiteLabel?: string;
   isExpired?: boolean;
+  isFreeToPlay?: boolean;
   timeLeft?: string;
   platforms?: string[];
   isEstimated?: boolean;
@@ -64,6 +67,8 @@ export interface Deal {
   trailerThumbnail?: string;
   isBundleNotice?: boolean;
   bundleGamesText?: string;
+  isPrime?: boolean;
+  isBundleItem?: boolean;
   steamDescription?: string;
   playtimeFormatted?: string;
   isNotFoundAfterSync?: boolean;
@@ -76,5 +81,9 @@ export interface Deal {
   flair?: string;
   selftext?: string;
   originalRedditTitle?: string;
+  isHeldMobileDeal?: boolean;
+  remainingKeys?: number;
+  requiredArp?: number;
+  requiredTier?: string;
 }
 

@@ -6,4 +6,6 @@ export const PRIME_GAMING_CONFIG = {
   PRIMARY_URL: 'https://luna.amazon.com/claims/home',
   // Fallback URL tested: HTTP 302 redirecting to luna.amazon.com/claims/home?g=s
   FALLBACK_URL: 'https://gaming.amazon.com/home',
+  // Prime Gaming notice card thumbnail
+  THUMBNAIL_URL: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSLXgyC9LAZMGDmVEsZMxnh0ubtsPyLQ05pSQpWzVToGA&s',
 };

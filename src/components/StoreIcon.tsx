@@ -49,17 +49,23 @@ const ALIASES: Record<string, string> = {
 };
 
 const SHORT: Record<string, string> = {
-  'epic games': 'Epic', 'epic games store': 'Epic', 'epic games mobile': 'Epic Mobile',
-  'alienware arena': 'Alienware', 'prime gaming': 'Prime Gaming', 'prime': 'Prime Gaming', 'amazon prime': 'Prime Gaming', 'google play': 'Play Store',
+  'epic games': 'Epic', 'epic games store': 'Epic', 'epic': 'Epic',
+  'epic games mobile': 'Epic', 'epic mobile': 'Epic',
+  'alienware arena': 'Alienware', 'alienware': 'Alienware', 'prime gaming': 'Prime Gaming', 'prime': 'Prime Gaming', 'amazon prime': 'Prime Gaming', 'google play': 'Play Store',
   'android/ios': 'Mobile', 'ios/android': 'Mobile', 'nintendo switch': 'Switch',
   'indiegala': 'IndieGala', 'steelseries': 'SteelSeries',
 };
 export const storeShortName = (name: string) => SHORT[(name || '').toLowerCase().trim()] ?? name ?? '';
 
-export function StoreIcon({ store, platform, size = 14, color = '#EDEDEB' }: { store?: string; platform?: string; size?: number; color?: string }) {
-  const raw = store || platform || '';
+const ICON_KEY_CACHE = new Map<string, string | null>();
+const ITCH_WORD_REGEX = /\bitch(?:\.io)?\b/i;
+
+function resolveIconKey(raw: string): string | null {
+  const cached = ICON_KEY_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+
   const name = raw.toLowerCase().trim();
-  let key = ALIASES[name];
+  let key: string | null = ALIASES[name] ?? null;
 
   // Resolve multi-store and slash-delimited combinations (e.g. "Playstation/Xbox/Nintendo Switch", "Steam/Android/iOS")
   if (!key && name.includes('/')) {
@@ -76,11 +82,14 @@ export function StoreIcon({ store, platform, size = 14, color = '#EDEDEB' }: { s
 
   // Resolve known keywords inside compound store names
   if (!key) {
-    if (name.includes('gleam') || name.includes('givee') || name.includes('.')) key = 'link';
+    if (name.includes('alienware')) key = 'alienware';
+    else if (name.includes('stove') || name.includes('smilegate')) key = 'stove';
+    else if (name.includes('lenovo') || name.includes('steelseries') || name.includes('indiegala')) key = 'gamepad';
+    else if (name.includes('gleam') || name.includes('givee') || name.includes('.')) key = 'link';
     else if (name.includes('steam')) key = 'steam';
     else if (name.includes('epic')) key = 'epic';
     else if (name.includes('gog')) key = 'gog';
-    else if (/\bitch(?:\.io)?\b/i.test(name)) key = 'itch';
+    else if (ITCH_WORD_REGEX.test(name)) key = 'itch';
     else if (name.includes('playstation') || name.startsWith('ps')) key = 'playstation';
     else if (name.includes('xbox')) key = 'xbox';
     else if (name.includes('switch') || name.includes('nintendo')) key = 'switch';
@@ -90,6 +99,17 @@ export function StoreIcon({ store, platform, size = 14, color = '#EDEDEB' }: { s
     else if (name === 'pc' || name.includes('windows')) key = 'pc';
     else if (name.includes('psa')) key = 'psa';
   }
+
+  if (ICON_KEY_CACHE.size < 250) {
+    ICON_KEY_CACHE.set(raw, key);
+  }
+  return key;
+}
+
+function StoreIconComponent({ store, platform, size = 14, color = '#EDEDEB' }: { store?: string; platform?: string; size?: number; color?: string }) {
+  const raw = store || platform || '';
+  const key = resolveIconKey(raw);
+  const name = raw.toLowerCase().trim();
 
   const box = { width: size, height: size, viewBox: '0 0 24 24' };
 
@@ -115,4 +135,5 @@ export function StoreIcon({ store, platform, size = 14, color = '#EDEDEB' }: { s
     </Svg>);
 }
 
+export const StoreIcon = React.memo(StoreIconComponent);
 export default StoreIcon;

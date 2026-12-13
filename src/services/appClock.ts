@@ -121,26 +121,27 @@ class AppClockService {
 
 export const appClock = new AppClockService();
 
-export function useAppClockSeconds(): number {
+export function useAppClock(tier: 'seconds' | 'minutes', enabled = true): number {
   const [now, setNow] = useState(() => appClock.getNow());
 
   useEffect(() => {
-    return appClock.subscribeSeconds((currentNow) => {
+    if (!enabled) return;
+    const subscribe =
+      tier === 'seconds'
+        ? (cb: ClockListener) => appClock.subscribeSeconds(cb)
+        : (cb: ClockListener) => appClock.subscribeMinutes(cb);
+    return subscribe((currentNow) => {
       setNow(currentNow);
     });
-  }, []);
+  }, [tier, enabled]);
 
   return now;
 }
 
-export function useAppClockMinutes(): number {
-  const [now, setNow] = useState(() => appClock.getNow());
+export function useAppClockSeconds(enabled = true): number {
+  return useAppClock('seconds', enabled);
+}
 
-  useEffect(() => {
-    return appClock.subscribeMinutes((currentNow) => {
-      setNow(currentNow);
-    });
-  }, []);
-
-  return now;
+export function useAppClockMinutes(enabled = true): number {
+  return useAppClock('minutes', enabled);
 }

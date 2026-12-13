@@ -4,9 +4,9 @@
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Claimr · Free PC &amp; Console Games Radar &amp; Giveaway Alerts</title>
-    <meta name="description" content="Never miss a free game again. Claimr monitors 100% free PC and console giveaways across Steam, Epic Games, GOG, Prime Gaming, PlayStation, and Xbox with real-time alerts." />
-    <meta name="keywords" content="free games, free steam games, free epic games, game giveaway alerts, free games radar, free gog games, prime gaming free games, free playstation games, free xbox games, free dlc, steam giveaway notifications, claimr" />
+    <title>Claimr · Independent Free Game Radar &amp; Deal Aggregator</title>
+    <meta name="description" content="Claimr is an open-source, independent deal aggregator tracking official 100% discount promotions on Steam, Epic Games Store, and GOG. No accounts or logins required — all claims occur directly on official store websites." />
+    <meta name="keywords" content="game deals aggregator, free games radar, giveaway alerts, official store discounts, steam deals, epic games promotions, gog giveaways, open source deal tracker, claimr" />
     <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
     <meta name="googlebot" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1" />
     <link rel="canonical" href="https://claimr-app.vercel.app/" />
@@ -153,27 +153,38 @@
       }
     </style>
 
-    <!-- Service Worker Registration & Update Detection -->
+    <!-- Service Worker Registration & Update Detection (Bypassed on localhost to prevent stale caches during development) -->
     <script>
       if ('serviceWorker' in navigator) {
-        window.addEventListener('load', function() {
-          navigator.serviceWorker.register('/sw.js').then(function(reg) {
-            reg.update();
-            if (reg.waiting) {
-              window.dispatchEvent(new CustomEvent('lq-sw-update-available'));
-            }
-            reg.addEventListener('updatefound', function() {
-              var newWorker = reg.installing;
-              if (newWorker) {
-                newWorker.addEventListener('statechange', function() {
-                  if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                    window.dispatchEvent(new CustomEvent('lq-sw-update-available'));
-                  }
-                });
-              }
+        if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+          navigator.serviceWorker.getRegistrations().then(function(regs) {
+            for (var r of regs) { r.unregister(); }
+          });
+          if ('caches' in window) {
+            caches.keys().then(function(names) {
+              for (var name of names) { caches.delete(name); }
             });
-          }).catch(function() {});
-        });
+          }
+        } else {
+          window.addEventListener('load', function() {
+            navigator.serviceWorker.register('/sw.js').then(function(reg) {
+              reg.update();
+              if (reg.waiting) {
+                window.dispatchEvent(new CustomEvent('lq-sw-update-available'));
+              }
+              reg.addEventListener('updatefound', function() {
+                var newWorker = reg.installing;
+                if (newWorker) {
+                  newWorker.addEventListener('statechange', function() {
+                    if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                      window.dispatchEvent(new CustomEvent('lq-sw-update-available'));
+                    }
+                  });
+                }
+              });
+            }).catch(function() {});
+          });
+        }
       }
     </script>
 
@@ -190,6 +201,9 @@
         --r: 8px;
       }
       * { box-sizing: border-box; }
+      html {
+        scrollbar-gutter: stable;
+      }
       html, body {
         height: 100%;
         margin: 0;

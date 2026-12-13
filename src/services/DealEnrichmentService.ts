@@ -1,13 +1,14 @@
 import { Deal } from '../models/Deal';
 import { getCachedDeal, saveCachedDeal } from './DealCache';
 import { fetchBotComment } from './redditService';
+import { isEpicMobileDeal } from './EpicMobileHelper';
 import { parseBotComment, getExpiryStatus, parseExpiryFromPostBody, checkIsFullyFree } from './FGFBotParser';
 import { expiredFeedService } from './ExpiredFeedService';
 import { tasksFeedService } from './TasksFeedService';
 import { enrichEpicDeal } from './EpicGamesEnricher';
 import { enrichSteamDeal } from './SteamGamesEnricher';
 import { fetchImageFromUrl } from '../utils/imageResolver';
-import { getTimeLeft, resolveGamerPowerRedirect, determineClaimMethod, getGameCover, classifyGiveawayHost, extractSteamAppId, isValidArtworkUrl, isGameOnlyDeal, cleanGameDescription, isThirdPartyTaskHost } from '../utils/dealUtils';
+import { getTimeLeft, resolveGamerPowerRedirect, determineClaimMethod, getGameCover, classifyGiveawayHost, extractSteamAppId, isValidArtworkUrl, isGameOnlyDeal, cleanGameDescription, isThirdPartyTaskHost, getCleanPlatform, cleanReviewScoreLabel } from '../utils/dealUtils';
 
 const MAX_CONCURRENT_ENRICHMENTS = 3;
 
@@ -141,7 +142,7 @@ class DealEnrichmentService {
         // ALWAYS keep deal.url as the primary giveaway link if valid external URL
         url: (deal.url && !deal.url.includes('reddit.com')) ? deal.url : (cached.url || deal.url),
         steamUrl: cached.steamUrl || deal.steamUrl || (cached.url?.includes('steampowered.com') ? cached.url : undefined),
-        expiryStatus: isExpiredFromFlair ? 'EXPIRED' : cached.expiryStatus,
+        expiryStatus: isExpiredFromFlair ? 'EXPIRED' : (deal.expiryStatus ?? cached.expiryStatus),
         claimMethod: (deal.source === 'gamerpower' || deal.id.startsWith('gp_') || (deal.url && deal.url.includes('gamerpower.com')))
           ? 'one_click'
           : (isTaskFromFlair
@@ -204,6 +205,8 @@ class DealEnrichmentService {
 
         if (botResult) {
           botCommentRaw = botResult.body;
+          if (botResult.androidUrl && !deal.androidUrl) deal.androidUrl = botResult.androidUrl;
+          if (botResult.iosUrl && !deal.iosUrl) deal.iosUrl = botResult.iosUrl;
           parsed = parseBotComment(botResult.body);
           if (parsed.isFullyFree === true) {
             finalExpiresAt = parsed.expiresAt || parseExpiryFromPostBody(deal.description) || finalExpiresAt;
@@ -224,20 +227,36 @@ class DealEnrichmentService {
         const hostInfo = classifyGiveawayHost(realGiveawayUrl);
 
         const isDirectSteamGiveaway = (realGiveawayUrl || '').toLowerCase().includes('steampowered.com');
-        const isSteamExpired = isDirectSteamGiveaway && steamData?.isExpired === true;
+        const isSteamExpired = (isDirectSteamGiveaway && steamData?.isExpired === true) || steamData?.isFreeToPlay === true;
+        if (isSteamExpired) {
+          await expiredFeedService.recordExpired(deal.id, deal.title, realGiveawayUrl);
+        }
+
+        const isThirdParty = isThirdPartyTaskHost(deal) || isThirdPartyTaskHost(realGiveawayUrl);
+        let isHostExpired = false;
+        if (isThirdParty) {
+          isHostExpired = await expiredFeedService.checkGiveawayHostExpiry(realGiveawayUrl);
+          if (isHostExpired) {
+            await expiredFeedService.recordExpired(deal.id, deal.title, realGiveawayUrl);
+          }
+        }
+        const isExpiredCombined = isExpiredFromFlair || isSteamExpired || isHostExpired || deal.isExpired || false;
+        const correctedPlatform = getCleanPlatform(deal.platform, deal.title, deal.instructions, realGiveawayUrl);
 
         const enriched: Deal = {
           ...deal,
+          platform: correctedPlatform,
           url: realGiveawayUrl,
           giveawayUrl: realGiveawayUrl,
           storeUrl: realStoreUrl,
-          isEntryRequired: isThirdPartyTaskHost(deal) || deal.isEntryRequired || false,
-          entrySiteLabel: deal.entrySiteLabel,
+          instructions: parsed.instructions || deal.instructions || (botCommentRaw ? botCommentRaw : undefined),
+          isEntryRequired: isThirdParty || deal.isEntryRequired || false,
+          entrySiteLabel: hostInfo.siteLabel || deal.entrySiteLabel,
           originalPrice: parsed.originalPrice || steamData?.originalPrice || deal.originalPrice,
           currentPrice: parsed.price || (isDirectSteamGiveaway ? steamData?.currentPrice : undefined) || deal.currentPrice || 'Free',
           expiresAt: finalExpiresAt,
-          isExpired: isExpiredFromFlair || isSteamExpired || deal.isExpired || false,
-          expiryStatus: (isExpiredFromFlair || isSteamExpired) ? 'EXPIRED' : (finalExpiresAt ? getExpiryStatus(finalExpiresAt) : (deal.expiryStatus || 'UNKNOWN')),
+          isExpired: isExpiredCombined,
+          expiryStatus: isExpiredCombined ? 'EXPIRED' : (finalExpiresAt ? getExpiryStatus(finalExpiresAt) : (deal.expiryStatus || 'UNKNOWN')),
           claimMethod: (deal.claimMethod === 'tasks' || isThirdPartyTaskHost(deal)) ? 'tasks' : 'one_click',
           developer: steamData?.developer || epicData?.developer || parsed.developer || deal.developer,
           aboutGame: (steamData?.description ? cleanGameDescription(steamData.description) : null) || epicData?.description || parsed.aboutGame || deal.aboutGame,
@@ -248,7 +267,10 @@ class DealEnrichmentService {
           releaseDate: steamData?.releaseDate || parsed.releaseDate || deal.releaseDate,
           achievements: parsed.achievements !== null && parsed.achievements !== undefined ? parsed.achievements : deal.achievements,
           tradingCards: parsed.tradingCards !== null && parsed.tradingCards !== undefined ? parsed.tradingCards : deal.tradingCards,
-          reviewScore: steamData?.reviewScore || parsed.reviewScore || deal.reviewScore,
+          reviewScore: cleanReviewScoreLabel(
+            steamData?.reviewScore || parsed.reviewScore || deal.reviewScore,
+            steamData?.steamRatingPercent !== undefined ? steamData.steamRatingPercent : deal.steamRatingPercent
+          ),
           steamDbRating: steamData?.steamDbRating || parsed.steamDbRating || deal.steamDbRating,
           steamRatingPercent: steamData?.steamRatingPercent !== undefined ? steamData.steamRatingPercent : deal.steamRatingPercent,
           steamReviewCount: steamData?.steamReviewCount !== undefined ? steamData.steamReviewCount : deal.steamReviewCount,
@@ -257,6 +279,12 @@ class DealEnrichmentService {
           timeLeft: getTimeLeft(finalExpiresAt || deal.endDate, deal.platform),
           isGame: steamData?.isGame !== undefined ? steamData.isGame : deal.isGame,
           type: deal.type,
+          androidUrl: isEpicMobileDeal(deal) ? (botResult?.androidUrl || deal.androidUrl) : undefined,
+          iosUrl: isEpicMobileDeal(deal) ? (botResult?.iosUrl || deal.iosUrl) : undefined,
+          isHeldMobileDeal: isEpicMobileDeal(deal) ? ((botResult?.androidUrl || botResult?.iosUrl || deal.androidUrl || deal.iosUrl) ? false : deal.isHeldMobileDeal) : false,
+          // 18+ from Steam required_age — applyClassifications will pick this up via isNsfw
+          isNsfw: deal.isNsfw || steamData?.isAdult || false,
+          is18Plus: deal.is18Plus || steamData?.isAdult || false,
         };
 
         await saveCachedDeal(deal.id, enriched, botCommentRaw);
@@ -277,6 +305,7 @@ class DealEnrichmentService {
           const isExpiredFromFlair = expiredFeedService.isExpired(deal.id);
           const isTaskFromFlair = tasksFeedService.isTask(deal.id);
           const finalExpiresAt = epicData.expiresAt || deal.expiresAt;
+          const isMobile = isEpicMobileDeal(deal);
           const enriched: Deal = {
             ...deal,
             expiresAt: finalExpiresAt,
@@ -293,7 +322,11 @@ class DealEnrichmentService {
             publisher: epicData.publisher || deal.publisher,
             aboutGame: epicData.description || deal.aboutGame,
             image: epicData.image || deal.image || 'placeholder',
-            url: epicData.url || deal.url,
+            url: isMobile ? deal.url : (epicData.url || deal.url),
+            giveawayUrl: isMobile ? deal.giveawayUrl : (epicData.url || deal.giveawayUrl),
+            storeUrl: isMobile ? deal.storeUrl : (epicData.url || deal.storeUrl),
+            androidUrl: isMobile ? deal.androidUrl : undefined,
+            iosUrl: isMobile ? deal.iosUrl : undefined,
             timeLeft: getTimeLeft(finalExpiresAt || deal.endDate, deal.platform),
           };
           await saveCachedDeal(deal.id, enriched, '');
@@ -317,22 +350,34 @@ class DealEnrichmentService {
           const isTaskFromFlair = tasksFeedService.isTask(deal.id);
           // Keep deal.url as the original giveaway link unless it was already a direct Steam store link
           const isDirectSteamUrl = (deal.url || '').toLowerCase().includes('steampowered.com');
-          // Only mark expired from Steam pricing if the deal was directly claiming on Steam store
-          const isSteamExpired = isDirectSteamUrl && steamData.isExpired === true;
+          // Only mark expired from Steam pricing if the deal was directly claiming on Steam store, or if it is permanently F2P
+          const isSteamExpired = (isDirectSteamUrl && steamData.isExpired === true) || steamData.isFreeToPlay === true;
           const isThirdPartyHost = (deal.url || '').includes('gaming.lenovo.com') ||
                                    (deal.url || '').includes('alienwarearena.com') ||
                                    (deal.url || '').includes('gleam.io') ||
-                                   (deal.url || '').includes('steelseries.com');
+                                   (deal.url || '').includes('steelseries.com') ||
+                                   (deal.url || '').includes('givee.club') ||
+                                   (deal.url || '').includes('keyhub.com') ||
+                                   isThirdPartyTaskHost(deal.url);
+          let isHostExpired = false;
+          if (isThirdPartyHost) {
+            isHostExpired = await expiredFeedService.checkGiveawayHostExpiry(deal.url);
+            if (isHostExpired) {
+              await expiredFeedService.recordExpired(deal.id, deal.title, deal.url);
+            }
+          }
           const directSteamAppId = extractSteamAppId(deal.url || deal.storeUrl || deal.steamUrl || deal.giveawayUrl || '');
           const officialSteamCover = directSteamAppId
             ? (steamData.image || getGameCover(deal.id, deal.url, deal.steamUrl))
             : undefined;
 
+          const isExpiredCombined = isExpiredFromFlair || isSteamExpired || isHostExpired || deal.isExpired || false;
+
           const enriched: Deal = {
             ...deal,
             url: isDirectSteamUrl ? (steamData.resolvedStoreUrl || deal.url) : deal.url,
-            isExpired: isExpiredFromFlair || isSteamExpired || deal.isExpired || false,
-            expiryStatus: (isExpiredFromFlair || isSteamExpired) ? 'EXPIRED' : (deal.expiresAt ? getExpiryStatus(deal.expiresAt) : (deal.expiryStatus || 'UNKNOWN')),
+            isExpired: isExpiredCombined,
+            expiryStatus: isExpiredCombined ? 'EXPIRED' : (deal.expiresAt ? getExpiryStatus(deal.expiresAt) : (deal.expiryStatus || 'UNKNOWN')),
             currentPrice: (isDirectSteamUrl ? steamData.currentPrice : undefined) || deal.currentPrice || 'Free',
             originalPrice: steamData.originalPrice || deal.originalPrice,
             claimMethod: isTaskFromFlair
@@ -354,7 +399,7 @@ class DealEnrichmentService {
                   ? deal.image
                   : ((isDirectSteamUrl ? steamData.image : undefined) || officialSteamCover || deal.image)),
             releaseDate: steamData.releaseDate || deal.releaseDate,
-            reviewScore: steamData.reviewScore,
+            reviewScore: cleanReviewScoreLabel(steamData.reviewScore, steamData.steamRatingPercent),
             steamDbRating: steamData.steamDbRating,
             steamRatingPercent: steamData.steamRatingPercent,
             steamReviewCount: steamData.steamReviewCount,
@@ -415,6 +460,14 @@ class DealEnrichmentService {
     
     if (botResult) {
       const { body: botComment, storeUrl: botStoreUrl } = botResult;
+      const isMobile = isEpicMobileDeal(deal);
+      if (isMobile) {
+        if (botResult.androidUrl && !deal.androidUrl) deal.androidUrl = botResult.androidUrl;
+        if (botResult.iosUrl && !deal.iosUrl) deal.iosUrl = botResult.iosUrl;
+      } else {
+        deal.androidUrl = undefined;
+        deal.iosUrl = undefined;
+      }
       const parsed = parseBotComment(botComment);
       
       const isExpiredFromFlair = expiredFeedService.isExpired(deal.id);
@@ -447,13 +500,23 @@ class DealEnrichmentService {
       const realStoreUrl = parsed.storeUrl || steamData?.steamUrl || epicData?.url || deal.storeUrl || deal.steamUrl;
       const hostInfo = classifyGiveawayHost(realGiveawayUrl);
 
+      const isThirdParty = isThirdPartyTaskHost(deal) || isThirdPartyTaskHost(realGiveawayUrl);
+      let isHostExpired = false;
+      if (isThirdParty) {
+        isHostExpired = await expiredFeedService.checkGiveawayHostExpiry(realGiveawayUrl);
+        if (isHostExpired) {
+          await expiredFeedService.recordExpired(deal.id, deal.title, realGiveawayUrl);
+        }
+      }
+      const isExpiredCombined = isExpiredFromFlair || steamData?.isExpired || isHostExpired || deal.isExpired || false;
+
       const enriched: Deal = {
           ...deal,
           originalPrice: parsed.originalPrice || steamData?.originalPrice || deal.originalPrice || undefined,
           currentPrice: parsed.price || steamData?.currentPrice || deal.currentPrice || undefined,
           expiresAt: finalExpiresAt,
-          isExpired: isExpiredFromFlair || steamData?.isExpired || deal.isExpired || false,
-          expiryStatus: (isExpiredFromFlair || steamData?.isExpired) ? 'EXPIRED' : (finalExpiresAt ? getExpiryStatus(finalExpiresAt) : (deal.expiryStatus || 'UNKNOWN')),
+          isExpired: isExpiredCombined,
+          expiryStatus: isExpiredCombined ? 'EXPIRED' : (finalExpiresAt ? getExpiryStatus(finalExpiresAt) : (deal.expiryStatus || 'UNKNOWN')),
           claimMethod: (isTaskFromFlair || isThirdPartyTaskHost(deal) || isThirdPartyTaskHost(realGiveawayUrl))
             ? 'tasks'
             : determineClaimMethod(
@@ -470,14 +533,15 @@ class DealEnrichmentService {
           genres: steamData?.genres || (parsed.genres.length > 0 ? parsed.genres : (deal.genres || undefined)),
           achievements: parsed.achievements !== null ? parsed.achievements : (deal.achievements || undefined),
           tradingCards: parsed.tradingCards !== null ? parsed.tradingCards : (deal.tradingCards || undefined),
-          reviewScore: parsed.reviewScore || steamData?.reviewScore || deal.reviewScore || undefined,
+          reviewScore: cleanReviewScoreLabel(
+            parsed.reviewScore || steamData?.reviewScore || deal.reviewScore,
+            steamData?.steamRatingPercent !== undefined ? steamData.steamRatingPercent : deal.steamRatingPercent
+          ),
           steamDbRating: parsed.steamDbRating || steamData?.steamDbRating || deal.steamDbRating || undefined,
           steamRatingPercent: steamData?.steamRatingPercent !== undefined ? steamData.steamRatingPercent : deal.steamRatingPercent,
           steamReviewCount: steamData?.steamReviewCount !== undefined ? steamData.steamReviewCount : deal.steamReviewCount,
           steamUrl: steamData?.steamUrl || (parsed.storeUrl?.includes('steampowered.com') ? parsed.storeUrl : undefined) || deal.steamUrl,
           steamAppId: steamData?.steamAppId || deal.steamAppId,
-          storeUrl: realStoreUrl,
-          giveawayUrl: realGiveawayUrl,
           isEntryRequired: false,
           entrySiteLabel: undefined,
           aboutGame: (steamData?.description ? cleanGameDescription(steamData.description) : null) || epicData?.description || parsed.aboutGame || deal.aboutGame,
@@ -487,10 +551,15 @@ class DealEnrichmentService {
           image: (deal.image && deal.image !== 'placeholder' && isValidArtworkUrl(deal.image))
             ? deal.image
             : (epicData?.image || resolvedImage || steamData?.image || deal.image),
-          url: realGiveawayUrl,
+          url: isMobile ? deal.url : realGiveawayUrl,
+          giveawayUrl: isMobile ? deal.giveawayUrl : realGiveawayUrl,
+          storeUrl: isMobile ? deal.storeUrl : realStoreUrl,
           timeLeft: getTimeLeft(finalExpiresAt || deal.endDate, deal.platform),
           isGame: steamData?.isGame !== undefined ? steamData.isGame : deal.isGame,
           type: deal.type,
+          androidUrl: isMobile ? (botResult?.androidUrl || deal.androidUrl) : undefined,
+          iosUrl: isMobile ? (botResult?.iosUrl || deal.iosUrl) : undefined,
+          isHeldMobileDeal: isMobile ? ((botResult?.androidUrl || botResult?.iosUrl || deal.androidUrl || deal.iosUrl) ? false : deal.isHeldMobileDeal) : false,
         };
 
       await saveCachedDeal(deal.id, enriched, botComment);
@@ -511,6 +580,7 @@ class DealEnrichmentService {
         resolvedImage = await fetchImageFromUrl(resolvedUrl, deal.title);
       }
 
+      const isMobile = isEpicMobileDeal(deal);
       const basicEnriched: Deal = {
         ...deal,
         expiresAt: finalExpiresAt,
@@ -529,8 +599,11 @@ class DealEnrichmentService {
         image: resolvedImage || 'placeholder',
         genres: steamData?.genres || deal.genres,
         releaseDate: steamData?.releaseDate || deal.releaseDate,
-        url: (deal.url && !deal.url.includes('reddit.com')) ? deal.url : (epicData?.url || resolvedUrl || deal.url),
-        steamUrl: steamData?.steamUrl || steamData?.resolvedStoreUrl || deal.steamUrl,
+        url: isMobile ? deal.url : ((deal.url && !deal.url.includes('reddit.com')) ? deal.url : (epicData?.url || resolvedUrl || deal.url)),
+        giveawayUrl: isMobile ? deal.giveawayUrl : (deal.giveawayUrl || (epicData?.url || resolvedUrl || deal.url)),
+        storeUrl: isMobile ? deal.storeUrl : (deal.storeUrl || (epicData?.url || resolvedUrl || deal.url)),
+        androidUrl: isMobile ? deal.androidUrl : undefined,
+        iosUrl: isMobile ? deal.iosUrl : undefined,
         timeLeft: getTimeLeft(finalExpiresAt || deal.endDate, deal.platform),
       };
 

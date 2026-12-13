@@ -1,4 +1,4 @@
-import { resolveEpicMobileUrls } from './EpicMobileHelper';
+import { resolveEpicMobileUrls, isEpicMobileDeal } from './EpicMobileHelper';
 import { RedditPost } from './redditService';
 import { Deal } from '../models/Deal';
 import { expiredFeedService } from './ExpiredFeedService';
@@ -14,6 +14,8 @@ import {
   normalizeEpicEndDate,
   isThirdPartyTaskHost,
   isPostRemovedByModerator,
+  isJunkOrTaskGiveaway,
+  isLowQualityItchDeal,
 } from '../utils/dealUtils';
 
 export function classifyDeal(title: string, description: string, platform?: string, url?: string, rawType?: string): {
@@ -37,7 +39,7 @@ export function classifyDeal(title: string, description: string, platform?: stri
 
   const titleLower = title.toLowerCase();
 
-  // Explicit Reddit tags like [Steam] (Game) or [Epic] (DLC) have highest priority
+  // Explicit Reddit tags like [Steam] (Game) or [Epic] (DLC)
   const hasGameTag =
     rawTypeLower === 'game' ||
     rawTypeLower === 'full_game' ||
@@ -60,21 +62,28 @@ export function classifyDeal(title: string, description: string, platform?: stri
     rawTypeLower === 'item' ||
     /\((?:other|loot|item)\)/i.test(title);
 
-  if (hasGameTag) {
+  // Beta / Playtest detection takes precedence over a mislabeled (Game) tag
+  // (e.g. Reddit users tagging Steam playtests as "[Steam] (Game) ... OPEN PLAYTEST")
+  const isPlaytestOrBeta =
+    hasBetaTag ||
+    /\b(closed beta|open beta|playtest|open playtest|alpha test|beta test|play-test)\b/i.test(titleLower);
+
+  const isDlc =
+    hasDlcTag ||
+    /\b(dlc|expansion|add-on|addon|season pass)\b/i.test(titleLower);
+
+  const isItem =
+    hasItemTag ||
+    /\b(skin|in-game item|currency pack|starter pack)\b/i.test(titleLower);
+
+  if (isPlaytestOrBeta) {
+    type = 'beta';
+  } else if (isDlc) {
+    type = 'dlc';
+  } else if (isItem) {
+    type = 'item';
+  } else if (hasGameTag) {
     type = isMobile ? 'mobile_game' : 'full_game';
-  } else if (hasDlcTag) {
-    type = 'dlc';
-  } else if (hasBetaTag) {
-    type = 'beta';
-  } else if (hasItemTag) {
-    type = 'item';
-  } else if (/\b(dlc|expansion|add-on|addon|season pass)\b/i.test(titleLower)) {
-    // Only infer DLC from title keywords, NEVER from description/body
-    type = 'dlc';
-  } else if (/\b(closed beta|open beta|playtest|alpha test)\b/i.test(titleLower)) {
-    type = 'beta';
-  } else if (/\b(skin|in-game item|currency pack|starter pack)\b/i.test(titleLower)) {
-    type = 'item';
   } else if (isMobile) {
     type = 'mobile_game';
   } else {
@@ -108,24 +117,43 @@ export function postToBasicDeal(post: RedditPost): Deal {
   const hostInfo = classifyGiveawayHost(url);
   const cleanPlat = getCleanPlatform(platform, title, selftext, url);
   const isTaskHost = isThirdPartyTaskHost(`${title} ${selftext} ${platform} ${url} ${cleanPlat}`);
+  const isDirectStore =
+    cleanPlat.toLowerCase().includes('epic') ||
+    cleanPlat.toLowerCase().includes('steam') ||
+    cleanPlat.toLowerCase().includes('gog') ||
+    cleanPlat.toLowerCase().includes('stove') ||
+    cleanPlat.toLowerCase().includes('itch') ||
+    cleanPlat.toLowerCase().includes('playstation') ||
+    cleanPlat.toLowerCase().includes('xbox');
+
+  const isJunk = isJunkOrTaskGiveaway(post) || isJunkOrTaskGiveaway(anyPost) || isJunkOrTaskGiveaway(`${title} ${selftext} ${platform} ${url}`);
+  const isLowQualityItch = isLowQualityItchDeal(post) || isLowQualityItchDeal(anyPost);
+
+  const finalClaimMethod = isTaskHost
+    ? 'tasks'
+    : (isTaskFromFlair && !isDirectStore)
+      ? 'tasks'
+      : (post.isTask && !isDirectStore)
+        ? 'tasks'
+        : claimMethod;
 
   const mappedDeal: Deal = {
     id: post.id,
     title: post.cleanTitle || title,
     platform: cleanPlat,
     type,
-    claimMethod: (isTaskFromFlair || post.isTask || isTaskHost) ? 'tasks' : claimMethod,
+    claimMethod: finalClaimMethod,
     image: post.coverImage || anyPost.image || getGameCover(post.id, url, undefined, selftext),
     url: url,
     giveawayUrl: anyPost.giveawayUrl || url,
     storeUrl: anyPost.storeUrl || anyPost.steamUrl,
     isEntryRequired: isTaskHost,
-    entrySiteLabel: isTaskHost ? cleanPlat : undefined,
+    entrySiteLabel: (cleanPlat === 'Alienware Arena' || cleanPlat === 'IndieGala' || isTaskHost) ? cleanPlat : undefined,
     author: post.author || anyPost.author,
     description: selftext || undefined,
     expiresAt: postBodyExpiry || anyPost.expiresAt,
-    expiryStatus: isExpiredFromFlair ? 'EXPIRED' : (postBodyExpiry ? getExpiryStatus(postBodyExpiry) : (anyPost.expiryStatus || undefined)),
-    isExpired: isExpiredFromFlair || anyPost.isExpired || false,
+    expiryStatus: (isJunk || isLowQualityItch) ? 'EXPIRED' : (isExpiredFromFlair ? 'EXPIRED' : (postBodyExpiry ? getExpiryStatus(postBodyExpiry) : (anyPost.expiryStatus || undefined))),
+    isExpired: isJunk || isLowQualityItch || isExpiredFromFlair || anyPost.isExpired || false,
     isNsfw: post.isNsfw || anyPost.isNsfw,
     createdAt: post.createdAt || anyPost.createdAt,
     publishedAt: post.createdAt || anyPost.createdAt || anyPost.publishedAt,
@@ -145,31 +173,56 @@ export function postToBasicDeal(post: RedditPost): Deal {
     originalRedditTitle: post.title || anyPost.title,
   };
 
-  // Extract mobile-specific URLs if in text or title
-  const fullText = (selftext + ' ' + url + ' ' + title).toLowerCase();
-  const androidUrlMatch = (selftext + ' ' + url).match(/https?:\/\/[^\s\)\>\]"']*(?:android|googleplay)[^\s\)\>\]"']*/i);
-  const iosUrlMatch = (selftext + ' ' + url).match(/https?:\/\/[^\s\)\>\]"']*(?:ios|appstore|apple)[^\s\)\>\]"']*/i);
-  if (androidUrlMatch) mappedDeal.androidUrl = androidUrlMatch[0];
-  if (iosUrlMatch) mappedDeal.iosUrl = iosUrlMatch[0];
+  // Determine if this specific post is exclusively for mobile
+  const rawContent = (anyPost.htmlContent || '') + ' ' + selftext + ' ' + url + ' ' + title;
+  const isExplicitEpicMobile =
+    cleanPlat.toLowerCase() === 'epic games mobile' ||
+    title.toLowerCase().includes('[epic games mobile]') ||
+    (cleanPlat.toLowerCase().includes('epic') && type === 'mobile_game');
 
-  const epicMobile = resolveEpicMobileUrls(title, url, selftext, platform);
-  if (epicMobile) {
-    if (epicMobile.androidUrl) mappedDeal.androidUrl = epicMobile.androidUrl;
-    if (epicMobile.iosUrl) mappedDeal.iosUrl = epicMobile.iosUrl;
+  if (isExplicitEpicMobile) {
     mappedDeal.type = 'mobile_game';
-    if (!mappedDeal.url || mappedDeal.url.includes('reddit.com') || mappedDeal.url.includes('gamerpower.com')) {
-      mappedDeal.url = epicMobile.androidUrl || epicMobile.iosUrl || mappedDeal.url;
-      mappedDeal.giveawayUrl = epicMobile.androidUrl || epicMobile.iosUrl || mappedDeal.giveawayUrl;
+    mappedDeal.platform = 'Epic Games Mobile';
+    mappedDeal.platforms = ['Android', 'iOS', 'Epic Games Mobile'];
+
+    const epicMobile = resolveEpicMobileUrls(title, url, rawContent, platform);
+    if (epicMobile) {
+      if (epicMobile.androidUrl) mappedDeal.androidUrl = epicMobile.androidUrl;
+      if (epicMobile.iosUrl) mappedDeal.iosUrl = epicMobile.iosUrl;
+      if (!mappedDeal.url || mappedDeal.url.includes('reddit.com') || mappedDeal.url.includes('gamerpower.com')) {
+        mappedDeal.url = epicMobile.androidUrl || epicMobile.iosUrl || mappedDeal.url;
+        mappedDeal.giveawayUrl = mappedDeal.url;
+      }
+    } else {
+      const androidUrlMatch = rawContent.match(/https?:\/\/[^\s\)\>\]"']*(?:android|googleplay)[^\s\)\>\]"']*/i);
+      const iosUrlMatch = rawContent.match(/https?:\/\/[^\s\)\>\]"']*(?:ios|appstore|apple)[^\s\)\>\]"']*/i);
+      if (androidUrlMatch) mappedDeal.androidUrl = androidUrlMatch[0];
+      if (iosUrlMatch) mappedDeal.iosUrl = iosUrlMatch[0];
     }
+
+    // Gating rule: Hold the mobile post until direct Android/iOS claim links arrive from Reddit
+    const validAndroid = mappedDeal.androidUrl && !mappedDeal.androidUrl.replace(/\/+$/, '').endsWith('/mobile');
+    const validIos = mappedDeal.iosUrl && !mappedDeal.iosUrl.replace(/\/+$/, '').endsWith('/mobile');
+    if (!validAndroid && !validIos) {
+      mappedDeal.isHeldMobileDeal = true;
+    } else {
+      mappedDeal.isHeldMobileDeal = false;
+    }
+  } else {
+    // Pure PC or console deal: DO NOT pollute with mobile URLs
+    mappedDeal.androidUrl = undefined;
+    mappedDeal.iosUrl = undefined;
   }
 
-  // Set Epic Mobile game timer similar to weekly giveaways instead of no expiry
+  // Align Epic date timestamps to 16:00:00 UTC if a date is present, but NEVER fabricate a fake future Thursday date if missing
   const isEpicPlatform = (mappedDeal.platform || '').toLowerCase().includes('epic') || (mappedDeal.url || '').toLowerCase().includes('epicgames.com');
-  const isEpicMobile = isEpicPlatform && ((mappedDeal.platform || '').toLowerCase().includes('mobile') || mappedDeal.type === 'mobile_game' || /agent\s*a/i.test(title));
-  if (isEpicMobile || (isEpicPlatform && (!mappedDeal.expiresAt || mappedDeal.expiresAt === 'N/A'))) {
-    const weeklyExpiry = normalizeEpicEndDate(mappedDeal.expiresAt || anyPost.expiresAt);
-    mappedDeal.expiresAt = weeklyExpiry;
-    mappedDeal.endDate = weeklyExpiry;
+  const existingDate = mappedDeal.expiresAt || mappedDeal.endDate || anyPost.expiresAt || anyPost.endDate;
+  if (isEpicPlatform && existingDate && existingDate !== 'N/A') {
+    const aligned = normalizeEpicEndDate(existingDate);
+    if (aligned) {
+      mappedDeal.expiresAt = aligned;
+      mappedDeal.endDate = aligned;
+    }
   }
 
   mappedDeal.isExpired = isExpiredFromFlair || isDealExpired(mappedDeal) || isPostRemovedByModerator(mappedDeal) || isPostRemovedByModerator(anyPost);

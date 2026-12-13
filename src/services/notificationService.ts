@@ -5,6 +5,7 @@ import { fetchFreeGameFindings, RedditPost, parseRedditTitle } from './redditSer
 import { getAppSettings, getSeenPosts, addSeenPosts } from './storageService';
 import { getCachedDeal } from './DealCache';
 import { Deal } from '../models/Deal';
+import { BACKEND_URL } from '../config/backend';
 import {
   normalizeTitle,
   getCanonicalPlatform,
@@ -12,12 +13,18 @@ import {
   isStoreHost,
   isThirdPartyTaskHost,
   determineClaimMethod,
+  isJunkOrTaskGiveaway,
+  isFreeToPlayOrTrial,
+  isDealExpired,
+  isLowQualityItchDeal,
+  hasActualArtwork,
 } from '../utils/dealUtils';
 
 let messaging: any = null;
 try {
   if (Platform.OS !== 'web') {
-    messaging = require('@react-native-firebase/messaging').default;
+    const rawMessaging = require('@react-native-firebase/messaging');
+    messaging = typeof rawMessaging === 'function' ? rawMessaging : (rawMessaging?.default || rawMessaging);
     if (__DEV__) {
       console.log('[NotificationService] Firebase Messaging initialized.');
     }
@@ -97,7 +104,23 @@ export async function requestNotificationPermissions(): Promise<boolean> {
   if (Platform.OS === 'web') {
     if (typeof window !== 'undefined' && 'Notification' in window) {
       try {
-        const permission = await Notification.requestPermission();
+        let permission: NotificationPermission = Notification.permission;
+        if (permission === 'default') {
+          try {
+            const req = Notification.requestPermission();
+            if (req && typeof req.then === 'function') {
+              permission = await req;
+            } else {
+              permission = await new Promise<NotificationPermission>((resolve) => {
+                Notification.requestPermission((p) => resolve(p));
+              });
+            }
+          } catch {
+            permission = await new Promise<NotificationPermission>((resolve) => {
+              Notification.requestPermission((p) => resolve(p));
+            });
+          }
+        }
         return permission === 'granted';
       } catch (err) {
         console.warn('[NotificationService] Web notification permission error:', err);
@@ -279,7 +302,15 @@ export function getCatchyNotificationDescription(
 /**
  * Send a local notification for a free game
  */
-export async function sendFreeGameNotification(post: RedditPost): Promise<void> {
+export async function sendFreeGameNotification(post: RedditPost, bypassContentFilter = false): Promise<void> {
+  if (!bypassContentFilter && (
+    isJunkOrTaskGiveaway(post as any) ||
+    isFreeToPlayOrTrial(post as any) ||
+    isDealExpired(post as any) ||
+    isLowQualityItchDeal(post as any)
+  )) {
+    return;
+  }
   const title = getCatchyNotificationTitle(post.platform, post.type, post.url, post.title, post.isTask);
   const { isTask } = resolveDealHostAndDifficulty(post.platform, post.url, post.title, post.selftext, post.isTask);
   const body = post.cleanTitle + (isTask ? ' · Tasks required' : '');
@@ -300,6 +331,9 @@ export async function sendFreeGameNotification(post: RedditPost): Promise<void> 
               gameTitle: post.cleanTitle,
               platform: post.platform,
               isTask: isTask,
+              publishedAt: (post as any).createdAt || Date.now(),
+              expiresAt: (post as any).expiresAt || undefined,
+              originalPrice: (post as any).originalPrice || undefined,
             },
           });
           return;
@@ -331,6 +365,9 @@ export async function sendFreeGameNotification(post: RedditPost): Promise<void> 
         gameTitle: post.cleanTitle,
         platform: post.platform,
         isTask: isTask,
+        publishedAt: (post as any).createdAt || Date.now(),
+        expiresAt: (post as any).expiresAt || undefined,
+        originalPrice: (post as any).originalPrice || undefined,
       },
       priority: Notifications.AndroidNotificationPriority.HIGH,
       ...Platform.select({
@@ -535,27 +572,99 @@ function cleanUrlForComparison(url?: string): string {
   }
 }
 
+const BACKEND_BASE_URL = BACKEND_URL;
+
+export interface WebPushPreferences {
+  enabled: boolean;
+  platforms: string[];
+  types: string[];
+  alwaysShow18Plus: boolean;
+  onlyOneClick: boolean;
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isDuplicateAlertLog(
+  logs: any[],
+  id: string,
+  title: string,
+  platform: string,
+  isAnnouncement = false
+): boolean {
+  if (!Array.isArray(logs) || logs.length === 0) return false;
+  if (logs.some((l: any) => l && l.id === id)) return true;
+  if (isAnnouncement) return false;
+
+  const incomingTitleClean = cleanTitleForMatching(title);
+  const incomingPlatCanonical = getCanonicalPlatform(platform);
+  if (!incomingTitleClean || incomingTitleClean.length < 2) return false;
+
+  const now = Date.now();
+  return logs.some((l: any) => {
+    if (!l || l.isAnnouncement) return false;
+    const logTitleClean = cleanTitleForMatching(l.title || '');
+    const logPlatCanonical = getCanonicalPlatform(l.platform || '');
+    const isRecent = Math.abs(now - (l.timestamp || 0)) < SEVEN_DAYS_MS;
+    return Boolean(logTitleClean && logTitleClean === incomingTitleClean && logPlatCanonical === incomingPlatCanonical && isRecent);
+  });
+}
+
+async function isNsfwBlockedBySettings(rawTitle: string, is18Flag?: boolean): Promise<boolean> {
+  const lower = (rawTitle || '').toLowerCase();
+  const isNsfwPost =
+    Boolean(is18Flag) ||
+    lower.includes('nsfw') ||
+    lower.includes('18+') ||
+    /\b(sex|sexual|porn|porno|pornography|hentai|eroge|adult.?only|xxx|nude|nudity|ecchi|r-?18)\b/i.test(rawTitle || '');
+  if (!isNsfwPost) return false;
+  const raw18PlusVal = await AsyncStorage.getItem('claimr_always_show_18plus');
+  const alwaysShow18 = raw18PlusVal === 'true' || raw18PlusVal === '"true"';
+  return !alwaysShow18;
+}
+
+export async function getCurrentWebPushPreferences(
+  override?: Partial<WebPushPreferences>
+): Promise<WebPushPreferences> {
+  const settings = await getAppSettings();
+  let alwaysShow18Plus = false;
+  try {
+    const raw18 = await AsyncStorage.getItem('claimr_always_show_18plus');
+    alwaysShow18Plus = raw18 === 'true' || raw18 === '"true"';
+  } catch {}
+
+  return {
+    enabled: override?.enabled ?? settings.notificationsEnabled ?? true,
+    platforms: override?.platforms ?? settings.notificationPlatforms ?? [],
+    types: override?.types ?? settings.notificationTypes ?? [],
+    alwaysShow18Plus: override?.alwaysShow18Plus ?? alwaysShow18Plus,
+    onlyOneClick: override?.onlyOneClick ?? Boolean(settings.onlyOneClickNotifications),
+  };
+}
+
 /**
  * Log a new alert to stored notification logs history
  */
-export async function addAlertLog(post: RedditPost): Promise<void> {
+export async function addAlertLog(post: RedditPost, skipTitleDedupe = false): Promise<boolean> {
   try {
     const raw = await AsyncStorage.getItem('fgf_notification_logs_v2');
     const logs = raw ? JSON.parse(raw) : [];
 
-    // Deduplicate
-    if (logs.some((l: any) => l.id === post.id)) {
-      return;
-    }
-
     const isAnnouncement = post.type === 'announcement';
+    const candidateTitle = isAnnouncement ? post.title : (post.cleanTitle || post.title);
+
+    // Deduplicate by ID (and 7-day normalized title + platform for auto-feeds)
+    if (skipTitleDedupe) {
+      if (Array.isArray(logs) && logs.some((l: any) => l && l.id === post.id)) return false;
+    } else if (isDuplicateAlertLog(logs, post.id, candidateTitle, post.platform || 'PC', isAnnouncement)) {
+      return false;
+    }
 
     // Resolve cover image from current feed cache or deal cache with robust matching
     let coverImage = post.coverImage;
 
     if (!coverImage) {
       try {
-        const feedCacheRaw = await AsyncStorage.getItem('fgf_merged_feed_cache_v3');
+        const feedCacheRaw = (await AsyncStorage.getItem('fgf_merged_feed_cache_v9')) || (await AsyncStorage.getItem('fgf_merged_feed_cache_v3'));
         const feedDeals: Deal[] = feedCacheRaw ? JSON.parse(feedCacheRaw) : [];
 
         const alertRedditId = extractRedditId(post.id) || extractRedditId(post.url);
@@ -651,7 +760,7 @@ export async function addAlertLog(post: RedditPost): Promise<void> {
           : getCatchyNotificationDescription(post.platform, post.type, post.url, post.title, hostDetails.isTask)
       ),
       timestamp: Date.now(),
-      platform: hostDetails.isDirectStore ? hostDetails.actualHost : post.platform,
+      platform: hostDetails.actualHost || post.platform,
       isLive: true,
       claimedCount: isAnnouncement ? 'Notice' : (hostDetails.isTask ? 'Tasks' : 'Active'),
       actionType: post.url ? 'claim' : 'details',
@@ -661,8 +770,10 @@ export async function addAlertLog(post: RedditPost): Promise<void> {
 
     const updated = [newAlert, ...logs].slice(0, 50); // Keep last 50 alerts
     await AsyncStorage.setItem('fgf_notification_logs_v2', JSON.stringify(updated));
+    return true;
   } catch (e) {
     console.error('Error adding alert log:', e);
+    return false;
   }
 }
 
@@ -702,7 +813,7 @@ export async function addAlertLogFromNotification(content: any): Promise<void> {
 
     const platform = isAnnouncement
       ? 'Announcement'
-      : (hostDetails.isDirectStore ? hostDetails.actualHost : (data.platform || 'PC'));
+      : (hostDetails.actualHost || data.platform || 'PC');
     const description = stripEmojis(rawBody || (isAnnouncement
       ? displayTitle
       : getCatchyNotificationDescription(data.platform || 'PC', data.type || 'game', url, rawTitle, hostDetails.isTask)));
@@ -710,8 +821,8 @@ export async function addAlertLogFromNotification(content: any): Promise<void> {
     const raw = await AsyncStorage.getItem('fgf_notification_logs_v2');
     const logs: any[] = raw ? JSON.parse(raw) : [];
 
-    // Deduplicate
-    if (logs.some((l) => l.id === id)) {
+    // Deduplicate by ID and 7-day normalized title + platform
+    if (isDuplicateAlertLog(logs, id, displayTitle || rawTitle, platform, isAnnouncement)) {
       return;
     }
 
@@ -757,23 +868,27 @@ export async function syncPendingPwaAlerts(): Promise<void> {
 
     const raw = await AsyncStorage.getItem('fgf_notification_logs_v2');
     const logs: any[] = raw ? JSON.parse(raw) : [];
-    const existingIds = new Set(logs.map((l: any) => l.id));
 
     let addedCount = 0;
     for (const a of swAlerts) {
-      if (a && a.id && !existingIds.has(a.id)) {
+      if (a && a.id) {
+        const alertTitle = stripEmojis(a.title || 'New Freebie Alert');
+        const alertPlatform = a.platform || 'Steam';
+        const isAnn = Boolean(a.isAnnouncement);
+        if (isDuplicateAlertLog(logs, a.id, alertTitle, alertPlatform, isAnn)) {
+          continue;
+        }
         logs.unshift({
           id: a.id,
-          title: stripEmojis(a.title || 'New Freebie Alert'),
+          title: alertTitle,
           description: stripEmojis(a.description || 'Limited time claim.'),
           timestamp: a.timestamp || Date.now(),
-          platform: a.platform || 'Steam',
+          platform: alertPlatform,
           isLive: true,
-          isAnnouncement: Boolean(a.isAnnouncement),
+          isAnnouncement: isAnn,
           actionUrl: a.actionUrl,
           coverImage: a.coverImage,
         });
-        existingIds.add(a.id);
         addedCount++;
       }
     }
@@ -840,11 +955,12 @@ export async function seedInitialSeenPosts(): Promise<void> {
   }
 }
 
-async function sendTokenToBackendWithRetry(token: string, retriesLeft = 3): Promise<void> {
+async function sendTokenToBackendWithRetry(token: string, retriesLeft = 3): Promise<boolean> {
+  if (!BACKEND_BASE_URL) return false;
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
-    const response = await fetch('https://lootquest-backend.onrender.com/register', {
+    const response = await fetch(`${BACKEND_BASE_URL}/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
@@ -853,25 +969,32 @@ async function sendTokenToBackendWithRetry(token: string, retriesLeft = 3): Prom
     clearTimeout(timeout);
     if (response.ok) {
       await AsyncStorage.setItem(FCM_TOKEN_CACHE_KEY, token);
-      if (__DEV__) {
-        console.log('[NotificationService] ✅ FCM token registered with backend.');
-      }
+      console.log('[NotificationService] ✅ FCM token registered with backend.');
+      return true;
     } else if (retriesLeft > 0) {
       setTimeout(() => sendTokenToBackendWithRetry(token, retriesLeft - 1), 3500);
+      return false;
     }
   } catch (err) {
     if (retriesLeft > 0) {
       setTimeout(() => sendTokenToBackendWithRetry(token, retriesLeft - 1), 3500);
+      return false;
     } else {
       console.warn('[NotificationService] Failed to register FCM token after retries:', err);
+      return false;
     }
   }
+  return false;
 }
+
+let isRegisteringFCM = false;
+let lastFCMRegistrationTime = 0;
 
 /**
  * Register FCM token with the backend.
+ * - Debounced: skips duplicate in-flight requests or calls within 60s of last sync.
  * - Skips gracefully if Firebase Messaging is unavailable (Expo Go / non-native builds).
- * - Sends the token on EVERY app launch (heartbeat/re-sync) so the backend
+ * - Sends the token on app launch (heartbeat/re-sync) so the backend
  *   automatically re-populates its token table after any redeploy that wipes
  *   in-memory or SQLite state. The backend upserts via INSERT OR REPLACE,
  *   so duplicate registrations are safe and cheap.
@@ -879,13 +1002,19 @@ async function sendTokenToBackendWithRetry(token: string, retriesLeft = 3): Prom
  *   of visual notification display permissions, ensuring active device registration.
  * - Fire-and-forget: never blocks app startup.
  */
-export async function registerFCMToken(): Promise<void> {
+export async function registerFCMToken(): Promise<boolean> {
+  const now = Date.now();
+  if (isRegisteringFCM || now - lastFCMRegistrationTime < 60000) {
+    return true;
+  }
+  isRegisteringFCM = true;
+
   try {
-    if (!messaging || Platform.OS === 'web') {
-      if (__DEV__) {
-        console.warn('[NotificationService] Skipping registerFCMToken: Firebase Messaging is not available.');
-      }
-      return;
+    if (Platform.OS === 'web') return false;
+
+    if (!messaging) {
+      console.warn('[NotificationService] Skipping registerFCMToken: Firebase Messaging is not available (Expo Go / non-native environment).');
+      return false;
     }
 
     // iOS requires explicit APNs notification permission before token registration
@@ -898,14 +1027,12 @@ export async function registerFCMToken(): Promise<void> {
           authStatus === 1 ||
           authStatus === 2;
         if (!enabled) {
-          if (__DEV__) {
-            console.warn('[NotificationService] iOS FCM permission not granted. Skipping token registration.');
-          }
-          return;
+          console.warn('[NotificationService] iOS FCM permission not granted. Skipping token registration.');
+          return false;
         }
       } catch (permErr) {
-        if (__DEV__) console.warn('[NotificationService] iOS requestPermission error:', permErr);
-        return;
+        console.warn('[NotificationService] iOS requestPermission error:', permErr);
+        return false;
       }
     }
 
@@ -915,30 +1042,31 @@ export async function registerFCMToken(): Promise<void> {
       fcmToken = await messaging().getToken();
     } catch (tokenErr: any) {
       if (tokenErr?.message?.includes('FIS_AUTH_ERROR')) {
-        if (__DEV__) {
-          console.warn('[NotificationService] Firebase FIS_AUTH_ERROR: Development package name not registered in Firebase console.');
-        }
+        console.warn('[NotificationService] Firebase FIS_AUTH_ERROR: Development package name not registered in Firebase console.');
       } else {
         console.warn('[NotificationService] messaging().getToken() failed:', tokenErr);
       }
-      return;
+      return false;
     }
 
     if (!fcmToken) {
-      if (__DEV__) {
-        console.warn('[NotificationService] Could not acquire FCM token. Device may not support FCM.');
-      }
-      return;
+      console.warn('[NotificationService] Could not acquire FCM token. Device may not support FCM.');
+      return false;
     }
 
-    if (__DEV__) {
-      console.log('[NotificationService] FCM Token acquired:', fcmToken.substring(0, 20) + '...');
-    }
+    console.log('[NotificationService] FCM Token acquired:', fcmToken.substring(0, 20) + '...');
 
     // Register token with backend (with auto-retry for cold boots)
-    sendTokenToBackendWithRetry(fcmToken, 3).catch(() => {});
+    const success = await sendTokenToBackendWithRetry(fcmToken, 3);
+    if (success) {
+      lastFCMRegistrationTime = Date.now();
+    }
+    return success;
   } catch (error: any) {
     console.error('[NotificationService] Error in registerFCMToken:', error);
+    return false;
+  } finally {
+    isRegisteringFCM = false;
   }
 }
 
@@ -961,37 +1089,103 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
  * Subscribes to standard browser Web Push (VAPID) and registers the subscription
  * with the Claimr backend server so notifications arrive even when PWA/browser is closed.
  */
-export async function registerWebPushSubscription(): Promise<boolean> {
+export async function registerWebPushSubscription(
+  overridePrefs?: Partial<WebPushPreferences>
+): Promise<boolean> {
+  if (!BACKEND_BASE_URL) return false;
   if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
   if (Notification.permission !== 'granted') return false;
 
   try {
-    const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
+    let reg: ServiceWorkerRegistration | null = null;
+    try {
+      reg = (await navigator.serviceWorker.getRegistration()) || null;
+      if (!reg) {
+        reg = await navigator.serviceWorker.register('/sw.js');
+      }
+    } catch (e) {
+      console.warn('[NotificationService] Service worker register check:', e);
+    }
+
+    const swReadyPromise = navigator.serviceWorker.ready;
+    const timeoutPromise = new Promise<ServiceWorkerRegistration | null>((resolve) =>
+      setTimeout(() => resolve(null), 5000)
+    );
+    const readyReg = await Promise.race([swReadyPromise, timeoutPromise]);
+    const finalReg = readyReg || reg;
+
+    if (!finalReg || !finalReg.pushManager) {
+      console.warn('[NotificationService] PushManager not available on registration.');
+      return false;
+    }
+
+    let sub = await finalReg.pushManager.getSubscription();
 
     if (!sub) {
       const convertedKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
-      sub = await reg.pushManager.subscribe({
+      sub = await finalReg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: convertedKey as any,
       });
     }
 
     if (sub) {
+      if (!BACKEND_BASE_URL) return false;
       const subJson = sub.toJSON();
-      await fetch('https://lootquest-backend.onrender.com/register-web-push', {
+      const preferences = await getCurrentWebPushPreferences(overridePrefs);
+      const res = await fetch(`${BACKEND_BASE_URL}/register-web-push`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription: subJson }),
+        body: JSON.stringify({ subscription: subJson, preferences }),
       });
-      console.log('[NotificationService] ✅ Web push subscription registered with backend.');
+      console.log('[NotificationService] ✅ Web push subscription & preferences registered with backend:', res.status);
       return true;
     }
   } catch (err) {
     console.warn('[NotificationService] Web push subscription failed:', err);
   }
   return false;
+}
+
+/**
+ * Syncs Web / PWA notification filter preferences (global toggle, stores, types, 18+)
+ * to the backend so unwanted or disabled deals are never pushed to this browser.
+ */
+export async function syncWebPushPreferences(
+  overridePrefs?: Partial<WebPushPreferences>
+): Promise<boolean> {
+  if (!BACKEND_BASE_URL) return false;
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+
+  try {
+    const preferences = await getCurrentWebPushPreferences(overridePrefs);
+    const reg = (await navigator.serviceWorker.getRegistration()) || null;
+    if (!reg || !reg.pushManager) return false;
+
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      if (preferences.enabled && Notification.permission === 'granted') {
+        return await registerWebPushSubscription(preferences);
+      }
+      return false;
+    }
+
+    const res = await fetch(`${BACKEND_BASE_URL}/update-web-push-preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: sub.endpoint,
+        subscription: sub.toJSON(),
+        preferences,
+      }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.warn('[NotificationService] Failed to sync web push preferences:', err);
+    return false;
+  }
 }
 
 function cleanTitleForMatching(t: string): string {
@@ -1145,7 +1339,7 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
     const notification = remoteMessage.notification || {};
     const title = data.title || notification.title || '';
     const body = data.body || notification.body || '';
-    const { url, postId, isCustom, image, redditTitle, platform, type } = data;
+    const { url, postId, isCustom, image, redditTitle, gameTitle, isManualPush, originalPrice, expiresAt, publishedAt, platform, type } = data;
 
     if (title || body) {
       const settings = await getAppSettings();
@@ -1214,8 +1408,16 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
       let rawTitle = '';
       if (redditTitle) {
         rawTitle = redditTitle;
+      } else if (gameTitle) {
+        const cleanGameName = String(gameTitle).trim();
+        const platformName = platform || 'Steam';
+        rawTitle = `[${platformName}] (Game) ${cleanGameName}`;
       } else if (title && title.startsWith('🆓 ')) {
         const cleanGameName = title.replace('🆓 ', '').trim();
+        const platformName = platform || 'Steam';
+        rawTitle = `[${platformName}] (Game) ${cleanGameName}`;
+      } else if (title && (!body || title !== body)) {
+        const cleanGameName = String(title).trim();
         const platformName = platform || 'Steam';
         rawTitle = `[${platformName}] (Game) ${cleanGameName}`;
       } else {
@@ -1240,52 +1442,67 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
         parsed.isTask
       );
 
+      const safeImageUrl =
+        image && hasActualArtwork({ image })
+          ? image
+          : undefined;
+
+      const parsedPubTime = publishedAt ? Number(publishedAt) : 0;
+      const resolvedCleanTitle = (gameTitle && String(gameTitle).trim()) || parsed.cleanTitle || title || 'Free Game';
       const mockPost: RedditPost = {
         id: postId || remoteMessage.messageId || String(Date.now()),
         title: rawTitle,
-        cleanTitle: parsed.cleanTitle || title || 'Free Game',
-        platform: hostDetails.isDirectStore ? hostDetails.actualHost : resolvedPlatform,
+        cleanTitle: resolvedCleanTitle,
+        platform: hostDetails.actualHost || resolvedPlatform,
         type: resolvedType,
         url: url || '',
         permalink: url || '',
         author: 'Freebie Radar',
-        createdAt: Date.now(),
+        createdAt: Number.isFinite(parsedPubTime) && parsedPubTime > 0 ? parsedPubTime : Date.now(),
         selftext: '',
         domain: '',
         isTask: hostDetails.isTask,
-        coverImage: image || undefined,
-      };
+        coverImage: safeImageUrl,
+        ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
+        ...(originalPrice ? { originalPrice: String(originalPrice) } : {}),
+      } as any;
 
-      // Deduplicate check: skip if we've already notified the user about this game on this platform within the last 7 days
-      const incomingTitleClean = cleanTitleForMatching(mockPost.cleanTitle || mockPost.title);
-      const incomingPlatCanonical = getCanonicalPlatform(mockPost.platform);
-      
-      const rawLogs = await AsyncStorage.getItem('fgf_notification_logs_v2');
-      if (rawLogs) {
-        let logs = [];
-        try {
-          logs = JSON.parse(rawLogs);
-        } catch (e) {
-          console.warn('[NotificationService] Error parsing notification logs history:', e);
-        }
-        const isDuplicate = logs.some((log: any) => {
-          const logTitleClean = cleanTitleForMatching(log.title);
-          const logPlatCanonical = getCanonicalPlatform(log.platform);
-          
-          const titleMatches = logTitleClean === incomingTitleClean;
-          const platformMatches = logPlatCanonical === incomingPlatCanonical;
-          
-          const timeDiff = Math.abs(Date.now() - (log.timestamp || 0));
-          const isRecent = timeDiff < 7 * 24 * 60 * 60 * 1000; // 7 days
-          
-          return titleMatches && platformMatches && isRecent;
-        });
+      const isAdminManualPush =
+        String(isManualPush || '').toLowerCase() === 'true' ||
+        String(mockPost.id || '').startsWith('custom_');
 
-        if (isDuplicate) {
-          if (__DEV__) {
-            console.log(`[NotificationService] Skipping duplicate notification for "${mockPost.cleanTitle}" on platform "${mockPost.platform}".`);
+      // Deduplicate auto-deals within 7 days; always deliver explicit admin manual pushes (custom_*)
+      if (!isAdminManualPush) {
+        const incomingTitleClean = cleanTitleForMatching(mockPost.cleanTitle || mockPost.title);
+        const incomingPlatCanonical = getCanonicalPlatform(mockPost.platform);
+
+        const rawLogs = await AsyncStorage.getItem('fgf_notification_logs_v2');
+        if (rawLogs) {
+          let logs = [];
+          try {
+            logs = JSON.parse(rawLogs);
+          } catch (e) {
+            console.warn('[NotificationService] Error parsing notification logs history:', e);
           }
-          return;
+          const isDuplicate = logs.some((log: any) => {
+            const logTitleClean = cleanTitleForMatching(log.title);
+            const logPlatCanonical = getCanonicalPlatform(log.platform);
+
+            const titleMatches = logTitleClean === incomingTitleClean;
+            const platformMatches = logPlatCanonical === incomingPlatCanonical;
+
+            const timeDiff = Math.abs(Date.now() - (log.timestamp || 0));
+            const isRecent = timeDiff < 7 * 24 * 60 * 60 * 1000; // 7 days
+
+            return titleMatches && platformMatches && isRecent;
+          });
+
+          if (isDuplicate) {
+            if (__DEV__) {
+              console.log(`[NotificationService] Skipping duplicate notification for "${mockPost.cleanTitle}" on platform "${mockPost.platform}".`);
+            }
+            return;
+          }
         }
       }
 
@@ -1327,8 +1544,62 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
         return;
       }
 
-      await sendFreeGameNotification(mockPost);
-      await addAlertLog(mockPost);
+      // Filter check 4: 18+ / NSFW — skip notification unless user opted into always-show-18+
+      const titleFor18Check = (mockPost.cleanTitle || mockPost.title || '').toLowerCase();
+      const rawTitleFor18Check = (rawTitle || '').toLowerCase();
+      const isNsfwPayload = remoteMessage.data?.is18Plus === 'true' || remoteMessage.data?.isNsfw === 'true';
+      const isNsfwPost =
+        isNsfwPayload ||
+        rawTitleFor18Check.includes('nsfw') ||
+        titleFor18Check.includes('nsfw') ||
+        titleFor18Check.includes('18+') ||
+        /\b(sex|sexual|porn|porno|pornography|hentai|eroge|adult.?only|xxx|nude|nudity|ecchi|r-?18)\b/i.test(mockPost.cleanTitle || mockPost.title || '');
+      if (isNsfwPost) {
+        const raw18PlusVal = await AsyncStorage.getItem('claimr_always_show_18plus');
+        // Value is stored as JSON.stringify(boolean) → "true" or "false"
+        const alwaysShow18 = raw18PlusVal === 'true' || raw18PlusVal === '"true"';
+        if (!alwaysShow18) {
+          if (__DEV__) {
+            console.log(`[NotificationService] Skipping 18+ notification for "${mockPost.cleanTitle}" (user has not opted into always-show-18+).`);
+          }
+          return;
+        }
+      }
+
+      // Filter check 5-7 apply to auto-feed drops; explicit Admin custom_* pushes only check user toggles
+      if (!isAdminManualPush) {
+        // Filter check 5: Purge Givee, Gleam & junk task giveaways completely
+        if (isJunkOrTaskGiveaway(mockPost) || isJunkOrTaskGiveaway({ title: rawTitle, url: remoteMessage.data?.url })) {
+          if (__DEV__) {
+            console.log(`[NotificationService] Dropping notification for junk/task giveaway "${mockPost.cleanTitle}".`);
+          }
+          return;
+        }
+
+        // Filter check 6: Purge Free-to-Play, free weekends, trials
+        if (isFreeToPlayOrTrial(mockPost as any) || isFreeToPlayOrTrial({ title: rawTitle, url: remoteMessage.data?.url } as any)) {
+          if (__DEV__) {
+            console.log(`[NotificationService] Dropping notification for free-to-play/trial game "${mockPost.cleanTitle}".`);
+          }
+          return;
+        }
+
+        // Filter check 7: Never notify for expired deals or low-quality itch.io items
+        if (
+          isDealExpired(mockPost as any) ||
+          isDealExpired({ title: rawTitle, url: remoteMessage.data?.url } as any) ||
+          isLowQualityItchDeal(mockPost as any) ||
+          isLowQualityItchDeal({ title: rawTitle, url: remoteMessage.data?.url } as any)
+        ) {
+          if (__DEV__) {
+            console.log(`[NotificationService] Dropping notification for expired or low-quality itch deal "${mockPost.cleanTitle}".`);
+          }
+          return;
+        }
+      }
+
+      await sendFreeGameNotification(mockPost, isAdminManualPush);
+      await addAlertLog(mockPost, isAdminManualPush);
 
       const currentUnreadRaw = await AsyncStorage.getItem('fgf_unread_alerts_count');
       const currentUnread = currentUnreadRaw ? Number(currentUnreadRaw) : 0;
@@ -1438,9 +1709,9 @@ if (messaging && Platform.OS !== 'web') {
 
     // Listen for FCM token refreshes and automatically sync with backend
     messaging().onTokenRefresh(async (refreshedToken: string) => {
-      if (!refreshedToken) return;
+      if (!refreshedToken || !BACKEND_BASE_URL) return;
       try {
-        await fetch('https://lootquest-backend.onrender.com/register', {
+        await fetch(`${BACKEND_BASE_URL}/register`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ token: refreshedToken }),
@@ -1482,6 +1753,24 @@ export function startWebDealPoller(onNewAlert?: () => void): () => void {
       if (newPosts.length === 0) return;
 
       for (const post of newPosts) {
+        if (
+          isJunkOrTaskGiveaway(post as any) ||
+          isFreeToPlayOrTrial(post as any) ||
+          isLowQualityItchDeal(post as any) ||
+          isDealExpired(post as any) ||
+          !hasActualArtwork(post as any)
+        ) {
+          continue;
+        }
+
+        if (settings.onlyOneClickNotifications && post.isTask) {
+          continue;
+        }
+
+        if (await isNsfwBlockedBySettings(post.cleanTitle || post.title || '', (post as any).over18)) {
+          continue;
+        }
+
         const platformMatches = isPlatformSelectedForNotification(
           post.platform || '',
           settings.notificationPlatforms || [],
@@ -1497,15 +1786,16 @@ export function startWebDealPoller(onNewAlert?: () => void): () => void {
 
         if (platformMatches && typeMatches) {
           // Push notifications on Web/PWA are delivered by backend VAPID Web Push through service worker.
-          // In-client poller only updates alert log & unread badge count to prevent duplicate notifications.
-          await addAlertLog(post);
+          // In-client poller only updates alert log & unread badge count when not already logged by Web Push.
+          const added = await addAlertLog(post);
+          if (added) {
+            const currentUnreadRaw = await AsyncStorage.getItem('fgf_unread_alerts_count');
+            const currentUnread = currentUnreadRaw ? Number(currentUnreadRaw) : 0;
+            await AsyncStorage.setItem('fgf_unread_alerts_count', String(currentUnread + 1));
 
-          const currentUnreadRaw = await AsyncStorage.getItem('fgf_unread_alerts_count');
-          const currentUnread = currentUnreadRaw ? Number(currentUnreadRaw) : 0;
-          await AsyncStorage.setItem('fgf_unread_alerts_count', String(currentUnread + 1));
-
-          if (onNewAlert) {
-            onNewAlert();
+            if (onNewAlert) {
+              onNewAlert();
+            }
           }
         }
       }

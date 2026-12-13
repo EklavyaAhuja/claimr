@@ -9,24 +9,27 @@ interface MonospacePullTickerProps {
   isSyncing: boolean;
   /** Whether sync completed in the last couple seconds */
   isSyncedJustNow?: boolean;
+  /** Pause scanner timer when parent screen is inactive */
+  isActive?: boolean;
 }
 
 const TOTAL_SEGMENTS = 8;
 const PULL_THRESHOLD = 65;
 
-export default function MonospacePullTicker({
+function MonospacePullTicker({
   pullDistance,
   isSyncing,
   isSyncedJustNow = false,
+  isActive = true,
 }: MonospacePullTickerProps) {
   const [scanStep, setScanStep] = useState(0);
   const scanDirectionRef = useRef(1);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  // Scanner animation loop while syncing
+  // Scanner animation loop while syncing (only when parent tab is active)
   useEffect(() => {
     let timer: NodeJS.Timeout | null = null;
-    if (isSyncing) {
+    if (isSyncing && isActive) {
       timer = setInterval(() => {
         setScanStep((prev) => {
           let next = prev + scanDirectionRef.current;
@@ -46,7 +49,7 @@ export default function MonospacePullTicker({
     return () => {
       if (timer) clearInterval(timer);
     };
-  }, [isSyncing]);
+  }, [isSyncing, isActive]);
 
   // Fade / visibility animation
   const isVisible = pullDistance > 10 || isSyncing || isSyncedJustNow;
@@ -153,3 +156,5 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
 });
+
+export default React.memo(MonospacePullTicker);

@@ -4,14 +4,26 @@ import { Platform } from 'react-native';
 
 if (Platform.OS === 'web' && typeof window !== 'undefined') {
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').then((reg) => {
-        reg.update(); // Immediately check and fetch latest sw.js
-        console.log('[PWA] Service Worker active with scope:', reg.scope);
-      }).catch((err) => {
-        console.warn('[PWA] Service Worker registration failed:', err);
+    if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+      navigator.serviceWorker.getRegistrations().then((regs) => {
+        for (const r of regs) { r.unregister(); }
       });
-    });
+    } else {
+      const registerSW = () => {
+        navigator.serviceWorker.register('/sw.js').then((reg) => {
+          reg.update(); // Immediately check and fetch latest sw.js
+          console.log('[PWA] Service Worker active with scope:', reg.scope);
+        }).catch((err) => {
+          console.warn('[PWA] Service Worker registration failed:', err);
+        });
+      };
+
+      if (document.readyState === 'complete') {
+        registerSW();
+      } else {
+        window.addEventListener('load', registerSW);
+      }
+    }
   }
 
   // Inject PWA Manifest, Apple Web App meta tags, and touch icons dynamically if missing

@@ -15,14 +15,16 @@ import {
   FlatList,
   NativeSyntheticEvent,
   NativeScrollEvent,
+  Linking,
 } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { hapticFeedback } from '../utils/haptics';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 import { Deal } from '../models/Deal';
 import { dealsStore } from '../services/dealsStore';
+import { fetchUpcomingFreeGames, UpcomingGameInfo } from '../services/EpicPromotionsService';
 import {
   isDealExpired,
   getTimeLeft,
@@ -34,20 +36,24 @@ import {
   isPostRemovedByModerator,
   cleanDisplayTitle,
   clearSessionFailedUrls,
+  cleanReviewScoreLabel,
 } from '../utils/dealUtils';
 import { Ionicons } from '@expo/vector-icons';
 import { COLORS, FONTS, RADIUS } from '../theme/theme';
+import { DISCORD_INVITE_URL } from '../config/community';
 import GameArtwork from '../components/GameArtwork';
 import CountdownClock from '../components/CountdownClock';
 import StoreIcon, { storeShortName } from '../components/StoreIcon';
 import TypeBadge from '../components/TypeBadge';
 import Price from '../components/Price';
-import { useAppClockMinutes } from '../services/appClock';
+import SyncUpdatedText from '../components/SyncUpdatedText';
 import { PosterCard, BannerCard, LandscapeCard, useCardPressScale } from '../components/UnifiedCards';
 import { HomeSkeleton, useSkeletonDisplay } from '../components/LootSkeleton';
 import AnimatedSyncHairline from '../components/AnimatedSyncHairline';
 import AnimatedCardEntrance from '../components/AnimatedCardEntrance';
+import AnimatedCountUp from '../components/AnimatedCountUp';
 import MonospacePullTicker from '../components/MonospacePullTicker';
+import { useNotifBanner } from '../utils/useNotifBanner';
 
 let hasAnimatedHomeFirstLaunch = false;
 
@@ -63,81 +69,6 @@ interface HomeScreenProps {
   onNavigateToFeed?: (params?: { filterUnclaimed?: boolean }) => void;
   isDetailOpen?: boolean;
   isActive?: boolean;
-}
-
-// ─── Stats Number Count-Up (Part 2 Item 4: 700ms ease-out) ──────────────────
-function AnimatedCountUp({
-  value,
-  prefix = '',
-  suffix = '',
-  duration = 900,
-  style,
-  reduceMotion = false,
-}: {
-  value: number | string;
-  prefix?: string;
-  suffix?: string;
-  duration?: number;
-  style?: any;
-  reduceMotion?: boolean;
-}) {
-  const numTarget =
-    typeof value === 'number'
-      ? value
-      : parseFloat(String(value).replace(/[^0-9.]/g, '')) || 0;
-
-  const [displayNum, setDisplayNum] = useState(() => (reduceMotion ? numTarget : 0));
-  const prevTargetRef = useRef(reduceMotion ? numTarget : 0);
-  const animFrameRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (reduceMotion) {
-      setDisplayNum(numTarget);
-      prevTargetRef.current = numTarget;
-      return;
-    }
-
-    const startVal = prevTargetRef.current;
-    const endVal = numTarget;
-    prevTargetRef.current = endVal;
-
-    if (startVal === endVal) {
-      setDisplayNum(endVal);
-      return;
-    }
-
-    const startTime = Date.now();
-
-    const frame = () => {
-      const now = Date.now();
-      const elapsed = now - startTime;
-      const progress = Math.min(1, elapsed / duration);
-      // ease-out cubic
-      const ease = 1 - Math.pow(1 - progress, 3);
-      const current = startVal + (endVal - startVal) * ease;
-      setDisplayNum(Math.round(current));
-
-      if (progress < 1) {
-        animFrameRef.current = requestAnimationFrame(frame);
-      } else {
-        setDisplayNum(endVal);
-      }
-    };
-
-    animFrameRef.current = requestAnimationFrame(frame);
-
-    return () => {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-    };
-  }, [numTarget, duration, reduceMotion]);
-
-  return (
-    <Text style={style}>
-      {prefix}
-      {displayNum.toLocaleString()}
-      {suffix}
-    </Text>
-  );
 }
 
 function getGreetingBase(): string {
@@ -221,7 +152,7 @@ export function getDetailScreenActive() {
   return isDetailScreenActive;
 }
 
-function CompactDealRow({
+const CompactDealRow = React.memo(function CompactDealRow({
   deal,
   onPress,
 }: {
@@ -241,6 +172,7 @@ function CompactDealRow({
     deal.steamRatingPercent > 0 &&
     (deal.steamReviewCount ? deal.steamReviewCount >= 10 : true);
   const ratingPercent = hasRealRating ? deal.steamRatingPercent : null;
+  const reviewLabel = cleanReviewScoreLabel(deal.reviewScore, ratingPercent);
   const storeName = storeShortName(deal.platform).toUpperCase();
 
   return (
@@ -271,7 +203,7 @@ function CompactDealRow({
           {ratingPercent ? (
             <>
               <Text style={styles.compactRatingText}>
-                {ratingPercent}%{deal.reviewScore ? ` ${deal.reviewScore}` : ''}
+                {ratingPercent}%{reviewLabel ? ` ${reviewLabel}` : ''}
               </Text>
               <Text style={styles.compactDot}>·</Text>
             </>
@@ -288,7 +220,7 @@ function CompactDealRow({
       <Ionicons name="chevron-forward" size={16} color="#636366" />
     </Pressable>
   );
-}
+});
 
 // ─── Main HomeScreen Component ────────────────────────────────────────────────
 function HomeScreen({
@@ -300,37 +232,62 @@ function HomeScreen({
   isActive = true,
 }: HomeScreenProps) {
   const insets = useSafeAreaInsets();
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
+
+  // Notification / Deal Alerts banner state
+  const {
+    hasNotifPermission,
+    isNotifBannerDismissed,
+    handleEnableNotifications,
+    handleDismissNotifBanner,
+  } = useNotifBanner();
+
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const pendingTickRef = useRef(false);
 
   useEffect(() => {
     dealsStore.init();
     const unsub = dealsStore.subscribe(() => {
+      if (!isActiveRef.current) {
+        pendingTickRef.current = true;
+        return;
+      }
       setTick((t) => t + 1);
     });
     return () => unsub();
   }, []);
 
+  useEffect(() => {
+    if (isActive && pendingTickRef.current) {
+      pendingTickRef.current = false;
+      setTick((t) => t + 1);
+    }
+  }, [isActive]);
+
+  const [upcomingGames, setUpcomingGames] = useState<UpcomingGameInfo[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetchUpcomingFreeGames().then((games) => {
+      if (active) {
+        setUpcomingGames(games);
+      }
+    }).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const syncState = dealsStore.getSyncState();
   const refreshing = syncState === 'syncing';
-  const activeDeals = dealsStore.getActiveDeals();
-  const heroDeal = dealsStore.getHero();
-  const topRatedDeals = dealsStore.getTopRated();
-  const endingSoon = dealsStore.getEndingSoon();
-  const stats = dealsStore.getStats();
-  const primeNotice = dealsStore.getPrimeNotice();
-
-  const nowMs = useAppClockMinutes();
-  const lastSync = dealsStore.getLastSyncTimestamp();
+  const activeDeals = useMemo(() => dealsStore.getActiveDeals(), [tick]);
+  const heroDeal = useMemo(() => dealsStore.getHero(), [tick]);
+  const topRatedDeals = useMemo(() => dealsStore.getTopRated(), [tick]);
+  const endingSoon = useMemo(() => dealsStore.getEndingSoon(), [tick]);
+  const stats = useMemo(() => dealsStore.getStats(), [tick]);
+  const primeNotice = useMemo(() => dealsStore.getPrimeNotice(), [tick]);
   const isOffline = dealsStore.isOffline();
-  const updatedText = useMemo(() => {
-    if (!lastSync) return 'Updated just now';
-    const diffMins = Math.floor((nowMs - lastSync) / 60000);
-    if (diffMins <= 0) return 'Updated just now';
-    if (diffMins === 1) return 'Updated 1 min ago';
-    if (diffMins < 60) return `Updated ${diffMins} min ago`;
-    const diffHours = Math.floor(diffMins / 60);
-    return `Updated ${diffHours} hr ago`;
-  }, [nowMs, lastSync]);
 
   // Prefetch images for visible items ahead of time (Req 3)
   useEffect(() => {
@@ -354,7 +311,7 @@ function HomeScreen({
     });
   }, [heroDeal?.id, topRatedDeals.length, endingSoon.length]);
 
-  const [isReduceMotion, setIsReduceMotion] = useState(false);
+  const isReduceMotion = useReduceMotion();
   const [appState, setAppState] = useState(AppState.currentState);
 
   // First-launch list entrance (Part 2 Item b: initial cards rise 16px and fade in with 60ms stagger)
@@ -369,12 +326,12 @@ function HomeScreen({
     }
   }, []);
 
-  // Sync spin animation
+  // Sync spin animation (pause when tab is inactive)
   const syncSpinAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     let spinLoop: Animated.CompositeAnimation | null = null;
-    if (syncState === 'syncing' || refreshing) {
+    if (isActive && (syncState === 'syncing' || refreshing)) {
       syncSpinAnim.setValue(0);
       spinLoop = Animated.loop(
         Animated.timing(syncSpinAnim, {
@@ -391,7 +348,7 @@ function HomeScreen({
     return () => {
       spinLoop?.stop();
     };
-  }, [syncState, refreshing, syncSpinAnim]);
+  }, [isActive, syncState, refreshing, syncSpinAnim]);
 
   const syncSpinInterpolate = syncSpinAnim.interpolate({
     inputRange: [0, 1],
@@ -414,27 +371,28 @@ function HomeScreen({
     return () => sub.remove();
   }, []);
 
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setIsReduceMotion);
-    return subscribeToReduceMotion(setIsReduceMotion);
-  }, []);
-
   const handleImageError = useCallback((id: string) => {}, []);
 
   const topRatedKeyExtractor = useCallback((item: Deal, index: number) => `${item.id}_${index}`, []);
+
+  const getTopRatedItemLayout = useCallback(
+    (_: any, index: number) => ({ length: TOP_RATED_STEP, offset: TOP_RATED_STEP * index, index }),
+    []
+  );
 
   const renderTopRatedItem = useCallback(
     ({ item }: { item: Deal }) => (
       <View style={styles.topRatedItemWrap}>
         <LandscapeCard
           deal={item}
+          isClaimed={dealsStore.isClaimed(item.id)}
           onPress={onDealSelect}
           width={TOP_RATED_CARD_WIDTH}
           onImageError={handleImageError}
         />
       </View>
     ),
-    [onDealSelect, handleImageError]
+    [onDealSelect, handleImageError, tick]
   );
 
   const heroHostInfo = useMemo(() => (heroDeal ? getGiveawayHostName(heroDeal) : { host: '', isTaskHost: false }), [heroDeal]);
@@ -477,10 +435,10 @@ function HomeScreen({
   // Auto-advance every 3.8 seconds, pause on touch/drag or while looking at a game
   const startAutoAdvance = useCallback(() => {
     if (autoAdvanceTimerRef.current) clearInterval(autoAdvanceTimerRef.current);
-    if (isReduceMotion || appState !== 'active' || isDetailScreenActive || topRatedDeals.length < 2) return;
+    if (!isActive || isReduceMotion || appState !== 'active' || isDetailOpen || isDetailScreenActive || topRatedDeals.length < 2) return;
 
     autoAdvanceTimerRef.current = setInterval(() => {
-      if (isInteractingRef.current || isDetailScreenActive) return;
+      if (!isActive || isInteractingRef.current || isDetailOpen || isDetailScreenActive) return;
       const N = topRatedDeals.length;
       if (N < 2) return;
 
@@ -492,11 +450,11 @@ function HomeScreen({
         animated: true,
       });
 
-      // Silently normalize back to middle set when reaching the upper cycle threshold.
+      // Silently normalize back to middle set when stepping past the middle copy.
       // Shifting by an exact multiple of N cards is 100% invisible because all posters align identically.
-      if (nextIndex >= (REPEAT_COUNT - 4) * N) {
+      if (nextIndex >= (REPEAT_COUNT - 1) * N) {
         setTimeout(() => {
-          if (!isInteractingRef.current && !isDetailScreenActive) {
+          if (!isInteractingRef.current && !isDetailOpen && !isDetailScreenActive) {
             const shiftCycles = Math.floor(REPEAT_COUNT / 2);
             const normalizedIndex = nextIndex - shiftCycles * N;
             topRatedIndexRef.current = normalizedIndex;
@@ -508,7 +466,7 @@ function HomeScreen({
         }, 600);
       }
     }, 3800);
-  }, [isReduceMotion, appState, topRatedDeals.length, REPEAT_COUNT]);
+  }, [isReduceMotion, appState, topRatedDeals.length, REPEAT_COUNT, isDetailOpen, isActive]);
 
   useEffect(() => {
     startAutoAdvance();
@@ -555,44 +513,8 @@ function HomeScreen({
 
   // Section 2: Ending soon (Selector: unclaimed drops ending soon, excluding hero)
   const endingSoonDeals = useMemo(() => {
-    return dealsStore.getEndingSoon(heroDeal?.id).slice(0, 4);
-  }, [heroDeal?.id]);
-
-  // Real-data stats from central dealsStore
-  const targetFreeValue = stats.freeRightNowValue;
-  const [displayFreeValue, setDisplayFreeValue] = useState(targetFreeValue);
-  const currentFreeValueRef = useRef(displayFreeValue);
-
-  useEffect(() => {
-    const startVal = currentFreeValueRef.current;
-    if (Math.abs(targetFreeValue - startVal) < 0.01) return;
-
-    if (isReduceMotion) {
-      setDisplayFreeValue(targetFreeValue);
-      currentFreeValueRef.current = targetFreeValue;
-      return;
-    }
-
-    const startTime = Date.now();
-    const duration = 900; // 900ms ease-out cubic
-
-    const step = () => {
-      const elapsed = Date.now() - startTime;
-      const progress = Math.min(1, elapsed / duration);
-      const factor = 1 - Math.pow(1 - progress, 3);
-      const current = startVal + (targetFreeValue - startVal) * factor;
-      setDisplayFreeValue(current);
-
-      if (progress < 1) {
-        requestAnimationFrame(step);
-      } else {
-        currentFreeValueRef.current = targetFreeValue;
-        setDisplayFreeValue(targetFreeValue);
-      }
-    };
-
-    requestAnimationFrame(step);
-  }, [targetFreeValue, isReduceMotion]);
+    return endingSoon.filter((d) => d.id !== heroDeal?.id).slice(0, 4);
+  }, [endingSoon, heroDeal?.id]);
 
   const liveCount = stats.liveCount;
   const claimedCount = stats.claimedCount;
@@ -633,6 +555,7 @@ function HomeScreen({
   });
 
   const [pullDistance, setPullDistance] = useState(0);
+  const pullDistanceRef = useRef(0);
   const hasTriggeredHapticRef = useRef(false);
   const touchStartY = useRef(0);
   const isPullingRef = useRef(false);
@@ -655,12 +578,14 @@ function HomeScreen({
     if (scrollTop <= 2 && deltaY > 0) {
       isPullingRef.current = true;
       const damped = Math.min(90, deltaY * 0.45);
+      pullDistanceRef.current = damped;
       setPullDistance(damped);
       if (damped >= 60 && !hasTriggeredHapticRef.current) {
         hasTriggeredHapticRef.current = true;
         hapticFeedback.light();
       }
     } else if (isPullingRef.current && deltaY <= 0) {
+      pullDistanceRef.current = 0;
       setPullDistance(0);
       isPullingRef.current = false;
     }
@@ -669,32 +594,39 @@ function HomeScreen({
   const handlePullTouchEnd = useCallback(() => {
     if (Platform.OS !== 'web') return;
     if (isPullingRef.current) {
-      if (pullDistance >= 55) {
+      if (pullDistanceRef.current >= 55) {
         hapticFeedback.light();
         setEntranceTrigger(true);
         setTimeout(() => setEntranceTrigger(false), 1200);
         dealsStore.sync(true);
       }
+      pullDistanceRef.current = 0;
       setPullDistance(0);
       isPullingRef.current = false;
       hasTriggeredHapticRef.current = false;
     }
-  }, [pullDistance]);
+  }, []);
 
   const handleScroll = useCallback((event: any) => {
-    const y = event?.nativeEvent?.contentOffset?.y ?? 0;
-    if (y < 0) {
-      const dist = Math.abs(y);
-      setPullDistance(dist);
-      if (dist >= 65 && !hasTriggeredHapticRef.current) {
-        hasTriggeredHapticRef.current = true;
-        hapticFeedback.light();
+    if (Platform.OS === 'web') {
+      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
+      if (y < 0) {
+        const dist = Math.abs(y);
+        pullDistanceRef.current = dist;
+        setPullDistance(dist);
+        if (dist >= 65 && !hasTriggeredHapticRef.current) {
+          hasTriggeredHapticRef.current = true;
+          hapticFeedback.light();
+        }
+      } else {
+        if (pullDistanceRef.current !== 0 && !isPullingRef.current) {
+          pullDistanceRef.current = 0;
+          setPullDistance(0);
+        }
+        hasTriggeredHapticRef.current = false;
       }
-    } else {
-      if (pullDistance !== 0 && !isPullingRef.current) setPullDistance(0);
-      hasTriggeredHapticRef.current = false;
     }
-  }, [pullDistance]);
+  }, []);
 
   const { showSkeleton, contentFadeAnim } = useSkeletonDisplay(
     activeDeals.length === 0,
@@ -707,14 +639,14 @@ function HomeScreen({
 
   return (
     <Animated.View style={[styles.container, { opacity: contentFadeAnim }]}>
-      <AnimatedSyncHairline active={syncState === 'syncing' || refreshing} />
+      <AnimatedSyncHairline active={isActive && (syncState === 'syncing' || refreshing)} />
 
       <ScrollView
         ref={scrollRef}
         showsVerticalScrollIndicator={false}
         nestedScrollEnabled={true}
         onScroll={handleScroll}
-        scrollEventThrottle={16}
+        scrollEventThrottle={Platform.OS === 'android' ? 32 : 16}
         onTouchStart={handlePullTouchStart}
         onTouchMove={handlePullTouchMove}
         onTouchEnd={handlePullTouchEnd}
@@ -727,6 +659,7 @@ function HomeScreen({
               setEntranceTrigger(true);
               setTimeout(() => setEntranceTrigger(false), 1200);
               dealsStore.sync(true);
+              fetchUpcomingFreeGames(true).then((games) => setUpcomingGames(games)).catch(() => {});
             }}
             tintColor={Platform.OS === 'ios' ? '#EDEDEB' : undefined}
             colors={Platform.OS === 'android' ? ['#EDEDEB'] : undefined}
@@ -739,15 +672,26 @@ function HomeScreen({
           pullDistance={pullDistance}
           isSyncing={refreshing}
           isSyncedJustNow={syncState === 'synced_just_now'}
+          isActive={isActive}
         />
 
         {/* Top Header Row */}
         <View style={styles.topRow}>
           <Text style={styles.wordmarkSmall}>Claimr</Text>
           <View style={styles.headerRightGroup}>
-            {Boolean(updatedText) && (
-              <Text style={styles.updatedTextSmall}>{updatedText}</Text>
-            )}
+            <SyncUpdatedText style={styles.updatedTextSmall} />
+            <Pressable
+              onPress={() => Linking.openURL(DISCORD_INVITE_URL).catch(() => {})}
+              hitSlop={8}
+              style={({ pressed }) => [
+                styles.refreshBtn,
+                pressed && styles.syncPillPressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Join Discord for instant alerts"
+            >
+              <Ionicons name="logo-discord" size={16} color="#A5B4FC" />
+            </Pressable>
             <Pressable
               onPress={() => dealsStore.sync(true)}
               hitSlop={8}
@@ -779,6 +723,48 @@ function HomeScreen({
           </View>
         )}
 
+        {/* Deal Alerts Opt-in Banner */}
+        {!hasNotifPermission && !isNotifBannerDismissed && (
+          <View style={styles.notifBanner}>
+            <View style={styles.notifBannerLeft}>
+              <View style={styles.notifIconCircle}>
+                <Ionicons name="notifications-outline" size={15} color="#EDEDEB" />
+              </View>
+              <View style={{ flex: 1, marginRight: 8 }}>
+                <Text style={styles.notifBannerTitle}>Free Game Alerts</Text>
+                <Text style={styles.notifBannerSub}>Instant notifications when 100% free games drop.</Text>
+              </View>
+            </View>
+            <View style={styles.notifBannerActions}>
+              <Pressable
+                onPress={handleEnableNotifications}
+                style={styles.notifEnableBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Enable deal alerts"
+              >
+                <Text style={styles.notifEnableBtnText}>Enable</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => Linking.openURL(DISCORD_INVITE_URL).catch(() => {})}
+                style={{ paddingHorizontal: 8, paddingVertical: 6 }}
+                accessibilityRole="button"
+                accessibilityLabel="Get drops on Discord"
+              >
+                <Ionicons name="logo-discord" size={16} color="#A5B4FC" />
+              </Pressable>
+              <Pressable
+                onPress={handleDismissNotifBanner}
+                style={styles.notifDismissBtn}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss deal alerts"
+              >
+                <Ionicons name="close" size={16} color="#86868B" />
+              </Pressable>
+            </View>
+          </View>
+        )}
+
         {/* Editorial Greeting */}
         <Text style={styles.greeting} numberOfLines={1}>
           {getGreetingBase()}, {userName || 'Hunter'}.
@@ -790,7 +776,13 @@ function HomeScreen({
             <View style={styles.heroDot} />
             <Text style={styles.heroNumberLabel}>FREE RIGHT NOW</Text>
           </View>
-          <Text style={styles.bigHeroNumber}>${Math.round(displayFreeValue)}</Text>
+          <AnimatedCountUp
+            value={Math.round(stats.freeRightNowValue)}
+            prefix="$"
+            duration={900}
+            reduceMotion={isReduceMotion}
+            style={styles.bigHeroNumber}
+          />
         </View>
 
         {/* 2-Column Stats HUD: Ending soon and to claim */}
@@ -936,7 +928,7 @@ function HomeScreen({
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.railContent}
-              getItemLayout={(_, index) => ({ length: TOP_RATED_STEP, offset: TOP_RATED_STEP * index, index })}
+              getItemLayout={getTopRatedItemLayout}
               initialNumToRender={4}
               maxToRenderPerBatch={4}
               windowSize={3}
@@ -973,6 +965,76 @@ function HomeScreen({
           </View>
         )}
 
+        {/* Section 3: Upcoming Games (Epic Games & store calendar drops) */}
+        {upcomingGames.length > 0 && (
+          <View style={styles.sectionWrap}>
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionLabel}>UPCOMING</Text>
+              <Text style={styles.sectionCount}>{upcomingGames.length}</Text>
+            </View>
+
+            <View style={styles.upcomingList}>
+              {upcomingGames.map((game, idx) => (
+                <Pressable
+                  key={game.deal?.id || `${game.title}_${idx}`}
+                  onPress={() => {
+                    hapticFeedback.light();
+                    if (game.deal) {
+                      onDealSelect(game.deal);
+                    } else if (game.url) {
+                      Linking.openURL(game.url).catch(() => {});
+                    }
+                  }}
+                  style={({ pressed }) => [
+                    styles.upcomingRow,
+                    pressed && styles.upcomingRowPressed,
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Upcoming free game: ${game.title}`}
+                >
+                  <View style={styles.upcomingLeft}>
+                    {game.image ? (
+                      <ExpoImage
+                        source={{ uri: game.image }}
+                        style={styles.upcomingThumb}
+                        contentFit="cover"
+                        transition={200}
+                      />
+                    ) : (
+                      <View style={styles.upcomingThumbFallback}>
+                        <StoreIcon store="epic" size={16} color="#EDEDEB" />
+                      </View>
+                    )}
+                    <View style={styles.upcomingMeta}>
+                      <Text numberOfLines={1} style={styles.upcomingTitle}>
+                        {cleanDisplayTitle(game.title)}
+                      </Text>
+                      <View style={styles.upcomingSub}>
+                        <Text style={styles.upcomingStore}>{game.store}</Text>
+                        <Text style={styles.upcomingDot}>·</Text>
+                        <View style={styles.upcomingPriceWrap}>
+                          {game.originalPrice ? (
+                            <Text style={styles.upcomingStrikethrough}>
+                              {game.originalPrice}
+                            </Text>
+                          ) : null}
+                          <Text style={styles.upcomingFreeText}>Free</Text>
+                        </View>
+                      </View>
+                    </View>
+                  </View>
+
+                  <View style={styles.upcomingRight}>
+                    <Text style={styles.upcomingTimeBadge}>
+                      {game.timeRemainingText}
+                    </Text>
+                  </View>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+        )}
+
         {/* Prime Gaming Notice Row: below Ending soon and right above See all drops (non-removable) */}
         {primeNotice && (
           <Pressable
@@ -988,7 +1050,11 @@ function HomeScreen({
               </View>
               <View style={styles.primeNoticeTextWrap}>
                 <Text style={styles.primeNoticeTitle}>Prime Gaming</Text>
-                <Text style={styles.primeNoticeSub}>Free games available now</Text>
+                <Text style={styles.primeNoticeSub}>
+                  {primeNotice.gameNames.length > 0
+                    ? `${primeNotice.gameNames.length} free games available with Prime`
+                    : 'Free games available now'}
+                </Text>
               </View>
             </View>
 
@@ -1011,6 +1077,28 @@ function HomeScreen({
             <Text style={styles.browseAllFeedSub}>Every giveaway, with store and type filters</Text>
           </View>
           <Text style={styles.browseAllFeedCount}>{liveCount}</Text>
+        </Pressable>
+
+        {/* Discord Drop Bot Card */}
+        <Pressable
+          onPress={() => Linking.openURL(DISCORD_INVITE_URL).catch(() => {})}
+          unstable_pressDelay={0}
+          style={[styles.primeNoticeRow, { marginTop: 12 }]}
+          accessibilityRole="button"
+          accessibilityLabel="Join Discord Drop Bot"
+        >
+          <View style={styles.primeNoticeLeft}>
+            <View style={[styles.primeNoticeCrownWrap, { backgroundColor: 'rgba(88, 101, 242, 0.16)' }]}>
+              <Ionicons name="logo-discord" size={16} color="#A5B4FC" />
+            </View>
+            <View style={styles.primeNoticeTextWrap}>
+              <Text style={styles.primeNoticeTitle}>Discord Drop Bot</Text>
+              <Text style={styles.primeNoticeSub}>Instant #free-games pings before drops end</Text>
+            </View>
+          </View>
+          <View style={styles.primeNoticeRight}>
+            <Text style={[styles.primeNoticeTimeLeft, { color: '#A5B4FC' }]}>Join ↗</Text>
+          </View>
         </Pressable>
       </ScrollView>
     </Animated.View>
@@ -1053,6 +1141,63 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.medium,
     fontSize: 12,
     color: '#A1A1A6',
+  },
+  notifBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 14,
+  },
+  notifBannerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+  },
+  notifIconCircle: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+  },
+  notifBannerTitle: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13,
+    color: '#EDEDEB',
+    letterSpacing: -0.1,
+  },
+  notifBannerSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 11,
+    color: '#86868B',
+    marginTop: 1,
+  },
+  notifBannerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  notifEnableBtn: {
+    backgroundColor: '#EDEDEB',
+    paddingVertical: 6,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+  },
+  notifEnableBtnText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12,
+    color: '#0A0A0C',
+  },
+  notifDismissBtn: {
+    padding: 6,
   },
   compactList: {
     backgroundColor: '#0D0D0E',
@@ -1612,6 +1757,97 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.mono,
     fontSize: 11,
     color: '#86868B',
+  },
+  upcomingList: {
+    gap: 8,
+  },
+  upcomingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.02)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    borderRadius: 12,
+  },
+  upcomingRowPressed: {
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+  },
+  upcomingLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    minWidth: 0,
+    gap: 12,
+  },
+  upcomingThumb: {
+    width: 48,
+    height: 32,
+    borderRadius: 6,
+    backgroundColor: '#141416',
+  },
+  upcomingThumbFallback: {
+    width: 48,
+    height: 32,
+    borderRadius: 6,
+    backgroundColor: '#141416',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  upcomingMeta: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'center',
+    gap: 2,
+  },
+  upcomingTitle: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13,
+    color: '#EDEDEB',
+    letterSpacing: -0.1,
+  },
+  upcomingSub: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  upcomingStore: {
+    fontFamily: FONTS.regular,
+    fontSize: 11,
+    color: '#8E8E93',
+  },
+  upcomingDot: {
+    color: '#48484A',
+    fontSize: 10,
+  },
+  upcomingPriceWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  upcomingStrikethrough: {
+    fontFamily: FONTS.regular,
+    fontSize: 11,
+    color: '#636366',
+    textDecorationLine: 'line-through',
+  },
+  upcomingFreeText: {
+    fontFamily: FONTS.bold,
+    fontSize: 11,
+    color: '#10B981',
+  },
+  upcomingRight: {
+    flexShrink: 0,
+    marginLeft: 12,
+  },
+  upcomingTimeBadge: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 11,
+    color: '#F59E0B',
+    fontVariant: ['tabular-nums'],
   },
 });
 

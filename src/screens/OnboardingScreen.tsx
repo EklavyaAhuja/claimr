@@ -9,12 +9,14 @@ import {
   Easing,
   Platform,
   Dimensions,
+  KeyboardAvoidingView,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from '../components/LinearGradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { COLORS, FONTS, RADIUS } from '../theme/theme';
+
+const WrapperView = Platform.OS === 'web' ? View : KeyboardAvoidingView;
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const MAX_NAME_LENGTH = 20;
@@ -103,14 +105,15 @@ export default function OnboardingScreen({ onComplete }: OnboardingScreenProps) 
   const handleGetStarted = () => {
     Animated.timing(fadeAnim, {
       toValue: 0,
-      duration: 300,
+      duration: 250,
       useNativeDriver: useNative,
     }).start(() => {
       setStep('input');
+      slideAnim.setValue(20);
       Animated.parallel([
         Animated.timing(fadeAnim, {
           toValue: 1,
-          duration: 500,
+          duration: 350,
           useNativeDriver: useNative,
         }),
         Animated.spring(slideAnim, {
@@ -135,10 +138,20 @@ export default function OnboardingScreen({ onComplete }: OnboardingScreenProps) 
     }).start();
 
     await saveName(name.trim());
+    try {
+      await AsyncStorage.setItem('claimr_onboarding_completed', 'true');
+    } catch {}
 
     setTimeout(() => {
       onComplete(name.trim());
     }, 800);
+  };
+
+  const handleSkip = async () => {
+    try {
+      await AsyncStorage.setItem('claimr_onboarding_completed', 'true');
+    } catch {}
+    onComplete('Hunter');
   };
 
   if (step === 'welcome') {
@@ -174,7 +187,7 @@ export default function OnboardingScreen({ onComplete }: OnboardingScreenProps) 
 
           <TouchableOpacity style={styles.getStartedBtn} onPress={handleGetStarted} activeOpacity={0.8}>
             <Text style={styles.getStartedText}>Get Started</Text>
-            <Ionicons name="arrow-forward" size={20} color="#fff" />
+            <Ionicons name="arrow-forward" size={18} color="#000000" />
           </TouchableOpacity>
         </Animated.View>
 
@@ -188,9 +201,9 @@ export default function OnboardingScreen({ onComplete }: OnboardingScreenProps) 
   }
 
   return (
-    <KeyboardAvoidingView
+    <WrapperView
       style={[styles.container, { backgroundColor: COLORS.bg }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      {...(Platform.OS === 'ios' ? { behavior: 'padding' } : {})}
     >
       <Animated.View
         style={[
@@ -242,13 +255,21 @@ export default function OnboardingScreen({ onComplete }: OnboardingScreenProps) 
           }) }] }}>
             <Ionicons
               name={isConfirming ? 'checkmark-circle' : 'arrow-forward'}
-              size={isConfirming ? 24 : 20}
-              color="#fff"
+              size={isConfirming ? 24 : 18}
+              color={name.trim().length > 0 ? '#000000' : COLORS.textMuted}
             />
           </Animated.View>
-          <Text style={styles.confirmText}>
+          <Text style={[styles.confirmText, name.trim().length === 0 && styles.confirmTextDisabled]}>
             {isConfirming ? `Let's go, ${name}!` : name.trim().length > 0 ? `Continue as ${name}` : 'Enter your name'}
           </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.skipBtn}
+          onPress={handleSkip}
+          activeOpacity={0.7}
+        >
+          <Text style={styles.skipText}>Skip for now &rarr;</Text>
         </TouchableOpacity>
       </Animated.View>
 
@@ -257,13 +278,14 @@ export default function OnboardingScreen({ onComplete }: OnboardingScreenProps) 
         <View style={[styles.dot, styles.dotActive]} />
         <View style={styles.dot} />
       </View>
-    </KeyboardAvoidingView>
+    </WrapperView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+    width: '100%',
     backgroundColor: 'transparent',
     justifyContent: 'center',
     alignItems: 'center',
@@ -363,10 +385,10 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   getStartedText: {
-    fontSize: 14,
+    fontSize: 15,
     fontFamily: FONTS.bold,
-    color: '#FFFFFF',
-    letterSpacing: 1,
+    color: '#000000',
+    letterSpacing: 0.5,
   },
   confirmBtn: {
     flexDirection: 'row',
@@ -381,10 +403,25 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.border,
   },
   confirmText: {
-    fontSize: 14,
+    fontSize: 15,
     fontFamily: FONTS.bold,
-    color: '#FFFFFF',
+    color: '#000000',
     letterSpacing: 0.5,
+  },
+  confirmTextDisabled: {
+    color: COLORS.textMuted,
+  },
+  skipBtn: {
+    marginTop: 18,
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+  },
+  skipText: {
+    fontSize: 13,
+    fontFamily: FONTS.regular,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    letterSpacing: 0.2,
   },
   dotsContainer: {
     flexDirection: 'row',

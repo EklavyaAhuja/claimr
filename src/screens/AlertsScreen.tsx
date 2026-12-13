@@ -7,16 +7,29 @@ import {
   Pressable,
   Animated,
   Platform,
+  Linking,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
 import { COLORS, FONTS } from '../theme/theme';
-import { timeAgo } from '../utils/time';
+import { DISCORD_INVITE_URL } from '../config/community';
 import StoreIcon, { storeShortName } from '../components/StoreIcon';
+
+function timeAgo(timestamp: number): string {
+  const diff = Date.now() - timestamp;
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
 import { Deal } from '../models/Deal';
 import { AlertsSkeleton, useSkeletonDisplay } from '../components/LootSkeleton';
 import { dealsStore } from '../services/dealsStore';
+import { cleanDisplayTitle } from '../utils/dealUtils';
 import { hapticFeedback } from '../utils/haptics';
 import { syncPendingPwaAlerts } from '../services/notificationService';
 
@@ -49,20 +62,25 @@ interface AlertsScreenProps {
   onDealSelect?: (deal: Deal) => void;
 }
 
-function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
+function AlertsScreen({ isActive = true, onDealSelect }: AlertsScreenProps) {
   const insets = useSafeAreaInsets();
   const [alerts, setAlerts] = useState<AlertLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedFilter, setSelectedFilter] = useState('All');
   const [feedDeals, setFeedDeals] = useState<Deal[]>([]);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const pendingDealsRefreshRef = useRef(false);
+  const hasLoadedOnMountRef = useRef(false);
 
   useEffect(() => {
+    hasLoadedOnMountRef.current = true;
     loadAlerts(true);
     const cachedDeals = dealsStore.getActiveDeals();
     if (cachedDeals.length > 0) {
       setFeedDeals(cachedDeals);
     } else {
-      AsyncStorage.getItem('fgf_merged_feed_cache_v3').then((raw) => {
+      AsyncStorage.getItem('fgf_merged_feed_cache_v9').then((raw) => {
         if (raw) {
           try {
             const parsed = JSON.parse(raw);
@@ -73,15 +91,27 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
     }
 
     const unsub = dealsStore.subscribe(() => {
+      if (!isActiveRef.current) {
+        pendingDealsRefreshRef.current = true;
+        return;
+      }
       setFeedDeals(dealsStore.getActiveDeals());
     });
     return () => unsub();
   }, []);
 
   useEffect(() => {
-    if (isActive) {
-      loadAlerts(false);
+    if (!isActive) return;
+    if (pendingDealsRefreshRef.current) {
+      pendingDealsRefreshRef.current = false;
+      setFeedDeals(dealsStore.getActiveDeals());
     }
+    if (hasLoadedOnMountRef.current) {
+      // Skip duplicate fetch on initial mount; reload when user switches back to Alerts tab
+      hasLoadedOnMountRef.current = false;
+      return;
+    }
+    loadAlerts(false);
   }, [isActive]);
 
   const loadAlerts = async (showLoading = false) => {
@@ -95,12 +125,12 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
           const sanitized = parsed
-            .filter(
-              (a: AlertLog) =>
-                !a.title?.toLowerCase().includes('fireside feelings') &&
-                !a.title?.toLowerCase().includes('fishermurs') &&
-                !a.title?.toLowerCase().includes('slavistan')
-            )
+            .filter((a: AlertLog) => {
+              if (!a || !a.title) return false;
+              // Filter out stale alerts older than 30 days
+              if (a.timestamp && Date.now() - a.timestamp > 30 * 24 * 60 * 60 * 1000) return false;
+              return true;
+            })
             .map((a: AlertLog) => ({
               ...a,
               title: stripEmojis(a.title),
@@ -141,12 +171,33 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
     } catch {}
   };
 
+  // Pre-index active feed deals by ID and lowercase title for O(1) alert matching
+  const dealLookup = useMemo(() => {
+    const byId = new Map<string, Deal>();
+    const byTitle = new Map<string, Deal>();
+    for (const d of feedDeals) {
+      if (d.id) byId.set(d.id, d);
+      const t = (d.title || '').toLowerCase().trim();
+      if (t && !byTitle.has(t)) byTitle.set(t, d);
+    }
+    return { byId, byTitle };
+  }, [feedDeals]);
+
+  const findMatchingDeal = useCallback(
+    (alert: AlertLog): Deal | undefined => {
+      return (
+        dealLookup.byId.get(alert.id) ||
+        dealLookup.byTitle.get((alert.title || '').toLowerCase().trim()) ||
+        dealsStore.getDealById(alert.id) ||
+        dealsStore.findDealByTitleOrUrl(alert.title, alert.actionUrl) ||
+        undefined
+      );
+    },
+    [dealLookup]
+  );
+
   const handleAlertPress = (alert: AlertLog) => {
-    const match = feedDeals.find(
-      (d) =>
-        d.id === alert.id ||
-        d.title.toLowerCase().trim() === alert.title.toLowerCase().trim()
-    ) || dealsStore.getDealById(alert.id);
+    const match = findMatchingDeal(alert);
 
     if (match) {
       onDealSelect?.(match);
@@ -171,11 +222,9 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
     (alert: AlertLog): boolean => {
       if (alert.isLive === false) return false;
       if (feedDeals.length > 0) {
-        const match = feedDeals.find(
-          (d) =>
-            d.id === alert.id ||
-            d.title.toLowerCase().trim() === alert.title.toLowerCase().trim()
-        );
+        const match =
+          dealLookup.byId.get(alert.id) ||
+          dealLookup.byTitle.get((alert.title || '').toLowerCase().trim());
         if (match) {
           return !match.isExpired && match.expiryStatus !== 'EXPIRED';
         }
@@ -184,7 +233,7 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
       if (ageMs > 7 * 86400000) return false;
       return alert.isLive ?? true;
     },
-    [feedDeals]
+    [feedDeals.length, dealLookup]
   );
 
   // Active alerts count for header
@@ -229,12 +278,7 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
   // Clean description: savings amount or nothing (no repeated boilerplate)
   const getAlertDescription = useCallback(
     (alert: AlertLog): string => {
-      const match =
-        feedDeals.find(
-          (d) =>
-            d.id === alert.id ||
-            d.title.toLowerCase().trim() === alert.title.toLowerCase().trim()
-        ) || dealsStore.getDealById(alert.id);
+      const match = findMatchingDeal(alert);
 
       if (match && match.worth && !match.isEstimated && match.worth !== '$0' && match.worth !== 'N/A') {
         const clean = match.worth.startsWith('$') ? match.worth : `$${match.worth}`;
@@ -242,7 +286,7 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
       }
       return '';
     },
-    [feedDeals]
+    [findMatchingDeal]
   );
 
   const { showSkeleton, contentFadeAnim } = useSkeletonDisplay(loading, 400);
@@ -252,6 +296,11 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
   }
 
   const renderAlertCard = (item: AlertLog, isActiveDeal: boolean) => {
+    const matchedDeal = findMatchingDeal(item);
+    const rawDisplayTitle =
+      matchedDeal && (/^normally\s+/i.test(item.title || '') || /^free\s+on\s+/i.test(item.title || ''))
+        ? cleanDisplayTitle(matchedDeal.title)
+        : stripEmojis(item.title);
     const savingsText = getAlertDescription(item);
     return (
       <Pressable key={item.id} style={styles.logItem} onPress={() => handleAlertPress(item)}>
@@ -280,7 +329,7 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
 
         {/* Title */}
         <Text style={[styles.logTitle, !isActiveDeal && styles.logTitleEnded]}>
-          {stripEmojis(item.title)}
+          {rawDisplayTitle}
         </Text>
 
         {/* Description: savings amount or nothing */}
@@ -330,6 +379,22 @@ function AlertsScreen({ isActive, onDealSelect }: AlertsScreenProps) {
           </View>
           <Text style={styles.radarCountNumber}>{liveCount}</Text>
         </View>
+
+        <Pressable
+          onPress={() => Linking.openURL(DISCORD_INVITE_URL).catch(() => {})}
+          style={styles.discordStrip}
+          accessibilityRole="button"
+          accessibilityLabel="Join Discord for instant drop alerts"
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+            <Ionicons name="logo-discord" size={18} color="#A5B4FC" />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.discordStripTitle}>Instant drops in Discord</Text>
+              <Text style={styles.discordStripSub}>Join #free-games bot alerts</Text>
+            </View>
+          </View>
+          <Text style={styles.discordStripAction}>Join ↗</Text>
+        </Pressable>
 
         {/* Plain text filter tabs with 1px underline on active, horizontally scrollable */}
         <ScrollView
@@ -484,6 +549,34 @@ const styles = StyleSheet.create({
     gap: 16,
     marginTop: 20,
     paddingRight: 20,
+  },
+  discordStrip: {
+    marginTop: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    backgroundColor: 'rgba(88, 101, 242, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(88, 101, 242, 0.25)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  discordStripTitle: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13.5,
+    color: '#EDEDEB',
+  },
+  discordStripSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+    color: '#86868B',
+    marginTop: 1,
+  },
+  discordStripAction: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12.5,
+    color: '#A5B4FC',
   },
   plainTab: {
     flexDirection: 'row',

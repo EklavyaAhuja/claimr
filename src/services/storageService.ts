@@ -17,6 +17,7 @@ export interface AppSettings {
   hasMigratedToAllEnabledV3?: boolean;
   anonymousUsageCount: boolean; // e.g. default true
   introAnimation?: boolean;
+  hapticsEnabled?: boolean;
 }
 
 export const DEFAULT_NOTIFICATION_PLATFORMS = [
@@ -46,6 +47,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   hasMigratedToAllEnabledV3: true,
   anonymousUsageCount: true,
   introAnimation: true,
+  hapticsEnabled: true,
 };
 
 /**
@@ -110,6 +112,11 @@ export async function getAppSettings(): Promise<AppSettings> {
       parsed.notificationsEnabled = true;
       migrated = true;
     }
+
+    if (parsed.hapticsEnabled === undefined || parsed.hapticsEnabled === null) {
+      parsed.hapticsEnabled = true;
+      migrated = true;
+    }
     
     // Fallback: only if notificationPlatforms was never initialized
     if (!parsed.hasOwnProperty('notificationPlatforms') || !Array.isArray(parsed.notificationPlatforms)) {
@@ -165,7 +172,7 @@ export async function addSeenPosts(postIds: string[]): Promise<void> {
   }
 }
 
-import { cleanDisplayTitle } from '../utils/dealUtils';
+import { cleanDisplayTitle, normalizeTitle, dealsMatchVaultEntry } from '../utils/dealUtils';
 
 /**
  * CLAIMED AND TRACKED GAMES STORAGE (For Vault Screen)
@@ -177,21 +184,14 @@ export async function getClaimedPosts(): Promise<RedditPost[]> {
     const list = JSON.parse(raw);
     if (!Array.isArray(list)) return [];
 
-    // Deduplicate by clean title and id
-    const seen = new Set<string>();
+    // Deduplicate using vault entry matching (preserves mobile vs PC variants while merging cross-source dupes)
     const deduped: any[] = [];
     for (const item of list) {
       if (!item) continue;
-      const cleanKey = cleanDisplayTitle(item.title || item.cleanTitle || '').toLowerCase().trim();
-      const idKey = item.id ? String(item.id).trim() : '';
-      const key = cleanKey || idKey;
-      if (!key) continue;
-      if (seen.has(key) || (idKey && seen.has(idKey))) {
-        continue;
+      const alreadyExists = deduped.some((existing) => dealsMatchVaultEntry(item, existing));
+      if (!alreadyExists) {
+        deduped.push(item);
       }
-      seen.add(key);
-      if (idKey) seen.add(idKey);
-      deduped.push(item);
     }
     if (deduped.length !== list.length) {
       AsyncStorage.setItem('fgf_claimed_posts', JSON.stringify(deduped)).catch(() => {});
@@ -206,12 +206,7 @@ export async function getClaimedPosts(): Promise<RedditPost[]> {
 export async function addClaimedPost(post: RedditPost | any): Promise<void> {
   try {
     const current = await getClaimedPosts();
-    const postTitle = cleanDisplayTitle(post.title || post.cleanTitle || '').toLowerCase().trim();
-    const exists = current.some((p: any) => {
-      if (p.id && post.id && p.id === post.id) return true;
-      const pTitle = cleanDisplayTitle(p.title || p.cleanTitle || '').toLowerCase().trim();
-      return postTitle && pTitle && pTitle === postTitle;
-    });
+    const exists = current.some((p: any) => dealsMatchVaultEntry(post, p));
     if (exists) return;
     const updated = [post, ...current];
     await AsyncStorage.setItem('fgf_claimed_posts', JSON.stringify(updated));
@@ -220,18 +215,25 @@ export async function addClaimedPost(post: RedditPost | any): Promise<void> {
   }
 }
 
-export async function removeClaimedPost(postId: string, title?: string): Promise<void> {
+export async function removeClaimedPost(postId: string, title?: string, platform?: string): Promise<void> {
+  return removeClaimedPostsBatch([postId], title, platform);
+}
+
+export async function removeClaimedPostsBatch(postIds: string[], title?: string, platform?: string): Promise<void> {
   try {
+    const idSet = new Set(postIds.filter(Boolean));
     const current = await getClaimedPosts();
-    const cleanTargetTitle = (title || '').toLowerCase().trim();
+    const dummyTarget: any = { id: postIds[0], title, platform };
     const updated = current.filter((p: any) => {
-      if (p.id && postId && p.id === postId) return false;
-      if (cleanTargetTitle && (p.title || p.cleanTitle || '').toLowerCase().trim() === cleanTargetTitle) return false;
+      if (p.id && idSet.has(p.id)) return false;
+      if (title && dealsMatchVaultEntry(dummyTarget, p)) return false;
       return true;
     });
-    await AsyncStorage.setItem('fgf_claimed_posts', JSON.stringify(updated));
+    if (updated.length !== current.length) {
+      await AsyncStorage.setItem('fgf_claimed_posts', JSON.stringify(updated));
+    }
   } catch (e) {
-    console.error('Error removing claimed post:', e);
+    console.error('Error removing claimed posts:', e);
   }
 }
 

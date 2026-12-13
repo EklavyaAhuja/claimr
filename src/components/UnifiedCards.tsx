@@ -9,6 +9,10 @@ import {
   AccessibilityInfo,
   StyleProp,
   ViewStyle,
+  Platform,
+  Linking,
+  ToastAndroid,
+  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import GameArtwork from './GameArtwork';
@@ -22,21 +26,16 @@ import {
   getGiveawayHostName,
   cleanDisplayTitle,
   parseDateToMs,
+  getStoreDisplayName,
+  cleanReviewScoreLabel,
 } from '../utils/dealUtils';
 import { dealsStore } from '../services/dealsStore';
 import Gate18PlusModal from './Gate18PlusModal';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 import { copyToClipboard } from '../utils/clipboard';
 import { hapticFeedback } from '../utils/haptics';
 
-export function useReduceMotion(): boolean {
-  const [reduceMotion, setReduceMotion] = useState(false);
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setReduceMotion);
-    return subscribeToReduceMotion(setReduceMotion);
-  }, []);
-  return reduceMotion;
-}
+export { useReduceMotion };
 
 export function useCardPressScale(reduceMotion = false) {
   const scaleAnim = useRef(new Animated.Value(1)).current;
@@ -135,6 +134,7 @@ function PosterCardComponent({
   isVault = false,
   onDelete,
 }: PosterCardProps) {
+  const isClaimedState = isClaimed !== undefined ? isClaimed : dealsStore.isClaimed(deal.id);
   const reduceMotion = useReduceMotion();
   const { scaleAnim, handlePressIn, handlePressOut } = useCardPressScale(reduceMotion);
 
@@ -148,14 +148,21 @@ function PosterCardComponent({
   const [show18Modal, setShow18Modal] = React.useState(false);
   const isGated = deal.is18Plus && !dealsStore.is18PlusRevealed(deal.id);
 
-  const handleCardPress = () => {
+  const handleCardPress = useCallback(() => {
     if (isGated) {
       setShow18Modal(true);
       return;
     }
     onPress(deal);
     hapticFeedback.light();
-  };
+  }, [isGated, onPress, deal]);
+
+  const handleArtError = useCallback(() => {
+    onImageError?.(deal.id);
+  }, [onImageError, deal.id]);
+
+  const handleClose18Modal = useCallback(() => setShow18Modal(false), []);
+  const handleRevealed18Modal = useCallback(() => onPress(deal), [onPress, deal]);
 
   const handleCardLongPress = useCallback(async () => {
     if (onLongPress) {
@@ -172,6 +179,33 @@ function PosterCardComponent({
   const hostInfo = getGiveawayHostName(deal);
   const displayStore = hostInfo.isTaskHost ? hostInfo.host : storeShortName(deal.platform);
   const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
+
+  const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
+  const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
+  const storeDisplayName = getStoreDisplayName(deal);
+
+  const handleDirectClaimPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      if (directStoreUrl) {
+        Linking.openURL(directStoreUrl).catch(() => { });
+      }
+    },
+    [directStoreUrl]
+  );
+
+  const handleDirectClaimLongPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(label, ToastAndroid.SHORT);
+      } else {
+        Alert.alert(label);
+      }
+    },
+    [isClaimedState, storeDisplayName]
+  );
 
   return (
     <Animated.View
@@ -216,8 +250,29 @@ function PosterCardComponent({
               platform={deal.platform}
               isNsfw={deal.isNsfw}
               style={StyleSheet.absoluteFill}
-              onError={() => onImageError?.(deal.id)}
+              onError={handleArtError}
             />
+          )}
+          {!isVault && !isGated && directStoreUrl && !deal.isBundleNotice && (
+            <Pressable
+              onPress={handleDirectClaimPress}
+              onLongPress={handleDirectClaimLongPress}
+              hitSlop={{ top: 7, bottom: 7, left: 7, right: 7 }}
+              style={({ pressed }) => [
+                styles.quickClaimBtn,
+                isClaimedState && styles.quickClaimBtnClaimed,
+                pressed && styles.quickClaimBtnPressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+              accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
+            >
+              {isClaimedState ? (
+                <Ionicons name="checkmark" size={15} color="#D4D4D8" />
+              ) : (
+                <StoreIcon store={hostInfo.isTaskHost ? hostInfo.host : deal.platform} size={13} color="#EDEDEB" />
+              )}
+            </Pressable>
           )}
         </View>
 
@@ -241,7 +296,6 @@ function PosterCardComponent({
         <View style={styles.posterBottomRow}>
           {isClaimed && !isVault ? (
             <View style={styles.claimedRow}>
-              <Ionicons name="checkmark" size={11} color="#8E8E93" />
               <Text style={styles.claimedPlainText}>Claimed</Text>
             </View>
           ) : (
@@ -256,12 +310,14 @@ function PosterCardComponent({
         </View>
       </Pressable>
 
-      <Gate18PlusModal
-        visible={show18Modal}
-        dealId={deal.id}
-        onClose={() => setShow18Modal(false)}
-        onRevealed={() => onPress(deal)}
-      />
+      {show18Modal ? (
+        <Gate18PlusModal
+          visible={show18Modal}
+          dealId={deal.id}
+          onClose={handleClose18Modal}
+          onRevealed={handleRevealed18Modal}
+        />
+      ) : null}
     </Animated.View>
   );
 }
@@ -273,6 +329,11 @@ function arePosterPropsEqual(prev: PosterCardProps, next: PosterCardProps) {
     prev.deal.image === next.deal.image &&
     prev.deal.resolvedPoster === next.deal.resolvedPoster &&
     prev.deal.resolvedImage === next.deal.resolvedImage &&
+    prev.deal.platform === next.deal.platform &&
+    prev.deal.type === next.deal.type &&
+    prev.deal.worth === next.deal.worth &&
+    prev.deal.originalPrice === next.deal.originalPrice &&
+    prev.deal.isEstimated === next.deal.isEstimated &&
     prev.deal.steamRatingPercent === next.deal.steamRatingPercent &&
     prev.deal.steamReviewCount === next.deal.steamReviewCount &&
     prev.deal.reviewScore === next.deal.reviewScore &&
@@ -296,6 +357,7 @@ export interface LandscapeCardProps {
   onPress: (deal: Deal) => void;
   onLongPress?: (deal: Deal) => void;
   width?: number;
+  isClaimed?: boolean;
   style?: StyleProp<ViewStyle>;
   imageErrors?: Record<string, boolean>;
   onImageError?: (id: string) => void;
@@ -305,25 +367,34 @@ function LandscapeCardComponent({
   deal,
   onPress,
   onLongPress,
+  isClaimed,
   width = 270,
   style,
   imageErrors,
   onImageError,
 }: LandscapeCardProps) {
+  const isClaimedState = isClaimed !== undefined ? isClaimed : dealsStore.isClaimed(deal.id);
   const reduceMotion = useReduceMotion();
   const { scaleAnim, handlePressIn, handlePressOut } = useCardPressScale(reduceMotion);
 
   const [show18Modal, setShow18Modal] = React.useState(false);
   const isGated = deal.is18Plus && !dealsStore.is18PlusRevealed(deal.id);
 
-  const handleCardPress = () => {
+  const handleCardPress = useCallback(() => {
     if (isGated) {
       setShow18Modal(true);
       return;
     }
     onPress(deal);
     hapticFeedback.light();
-  };
+  }, [isGated, onPress, deal]);
+
+  const handleArtError = useCallback(() => {
+    onImageError?.(deal.id);
+  }, [onImageError, deal.id]);
+
+  const handleClose18Modal = useCallback(() => setShow18Modal(false), []);
+  const handleRevealed18Modal = useCallback(() => onPress(deal), [onPress, deal]);
 
   const handleCardLongPress = useCallback(async () => {
     if (onLongPress) {
@@ -341,13 +412,38 @@ function LandscapeCardComponent({
   const displayStore = hostInfo.isTaskHost ? hostInfo.host : storeShortName(deal.platform);
   const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
 
+  const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
+  const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
+  const storeDisplayName = getStoreDisplayName(deal);
+
+  const handleDirectClaimPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      if (directStoreUrl) {
+        Linking.openURL(directStoreUrl).catch(() => { });
+      }
+    },
+    [directStoreUrl]
+  );
+
+  const handleDirectClaimLongPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(label, ToastAndroid.SHORT);
+      } else {
+        Alert.alert(label);
+      }
+    },
+    [isClaimedState, storeDisplayName]
+  );
+
   const hasRealRating =
     typeof deal.steamRatingPercent === 'number' &&
     deal.steamRatingPercent > 0 &&
     (deal.steamReviewCount ? deal.steamReviewCount >= 10 : true);
   const ratingPercent = hasRealRating ? deal.steamRatingPercent : null;
-
-  const isClaimedState = dealsStore.isClaimed(deal.id);
 
   return (
     <Animated.View
@@ -388,8 +484,29 @@ function LandscapeCardComponent({
               platform={deal.platform}
               isNsfw={deal.isNsfw}
               style={StyleSheet.absoluteFill}
-              onError={() => onImageError?.(deal.id)}
+              onError={handleArtError}
             />
+          )}
+          {!isGated && directStoreUrl && !deal.isBundleNotice && (
+            <Pressable
+              onPress={handleDirectClaimPress}
+              onLongPress={handleDirectClaimLongPress}
+              hitSlop={{ top: 7, bottom: 7, left: 7, right: 7 }}
+              style={({ pressed }) => [
+                styles.quickClaimBtn,
+                isClaimedState && styles.quickClaimBtnClaimed,
+                pressed && styles.quickClaimBtnPressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+              accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
+            >
+              {isClaimedState ? (
+                <Ionicons name="checkmark" size={15} color="#D4D4D8" />
+              ) : (
+                <StoreIcon store={hostInfo.isTaskHost ? hostInfo.host : deal.platform} size={13} color="#EDEDEB" />
+              )}
+            </Pressable>
           )}
         </View>
 
@@ -414,7 +531,6 @@ function LandscapeCardComponent({
         <View style={styles.landscapeBottomRow}>
           {isClaimedState ? (
             <View style={styles.claimedRow}>
-              <Ionicons name="checkmark" size={11} color="#8E8E93" />
               <Text style={styles.claimedPlainText}>Claimed</Text>
             </View>
           ) : (
@@ -429,12 +545,14 @@ function LandscapeCardComponent({
         </View>
       </Pressable>
 
-      <Gate18PlusModal
-        visible={show18Modal}
-        dealId={deal.id}
-        onClose={() => setShow18Modal(false)}
-        onRevealed={() => onPress(deal)}
-      />
+      {show18Modal ? (
+        <Gate18PlusModal
+          visible={show18Modal}
+          dealId={deal.id}
+          onClose={handleClose18Modal}
+          onRevealed={handleRevealed18Modal}
+        />
+      ) : null}
     </Animated.View>
   );
 }
@@ -446,10 +564,15 @@ function areLandscapePropsEqual(prev: LandscapeCardProps, next: LandscapeCardPro
     prev.deal.image === next.deal.image &&
     prev.deal.resolvedImage === next.deal.resolvedImage &&
     prev.deal.platform === next.deal.platform &&
+    prev.deal.type === next.deal.type &&
+    prev.deal.worth === next.deal.worth &&
+    prev.deal.originalPrice === next.deal.originalPrice &&
+    prev.deal.isEstimated === next.deal.isEstimated &&
     prev.deal.steamRatingPercent === next.deal.steamRatingPercent &&
     prev.deal.steamReviewCount === next.deal.steamReviewCount &&
     prev.deal.reviewScore === next.deal.reviewScore &&
     prev.deal.is18Plus === next.deal.is18Plus &&
+    prev.isClaimed === next.isClaimed &&
     prev.width === next.width &&
     prev.onPress === next.onPress &&
     prev.onLongPress === next.onLongPress
@@ -490,14 +613,21 @@ function BannerCardComponent({
   const [show18Modal, setShow18Modal] = React.useState(false);
   const isGated = deal.is18Plus && !dealsStore.is18PlusRevealed(deal.id);
 
-  const handleCardPress = () => {
+  const handleCardPress = useCallback(() => {
     if (isGated) {
       setShow18Modal(true);
       return;
     }
     onPress(deal);
     hapticFeedback.light();
-  };
+  }, [isGated, onPress, deal]);
+
+  const handleArtError = useCallback(() => {
+    onImageError?.(deal.id);
+  }, [onImageError, deal.id]);
+
+  const handleClose18Modal = useCallback(() => setShow18Modal(false), []);
+  const handleRevealed18Modal = useCallback(() => onPress(deal), [onPress, deal]);
 
   const handleCardLongPress = useCallback(async () => {
     if (onLongPress) {
@@ -511,12 +641,15 @@ function BannerCardComponent({
     }
   }, [deal, onLongPress]);
 
-  const effectiveEndDate = deal.expiresAt || deal.endDate;
-  const rawTime = effectiveEndDate
-    ? getTimeLeft(effectiveEndDate, deal.platform)
-    : (deal.timeLeft && !deal.timeLeft.includes('7d 1h') ? deal.timeLeft : 'No expiry');
+  const isPrimeNoticeCard = Boolean(deal.isBundleNotice || deal.id === 'prime-gaming-notice');
+  const effectiveEndDate = isPrimeNoticeCard ? undefined : (deal.expiresAt || deal.endDate);
+  const rawTime = isPrimeNoticeCard
+    ? 'No expiry'
+    : (effectiveEndDate
+      ? getTimeLeft(effectiveEndDate, deal.platform)
+      : (deal.timeLeft && !deal.timeLeft.includes('7d 1h') ? deal.timeLeft : 'No expiry'));
   const timeInfo = formatBannerTime(rawTime);
-  const urgent = isUnder12Hours(deal);
+  const urgent = !isPrimeNoticeCard && isUnder12Hours(deal);
 
   const hasRealRating =
     typeof deal.steamRatingPercent === 'number' &&
@@ -529,6 +662,33 @@ function BannerCardComponent({
   const hostInfo = getGiveawayHostName(deal);
   const displayStore = hostInfo.isTaskHost ? hostInfo.host : storeShortName(deal.platform);
   const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
+
+  const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
+  const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
+  const storeDisplayName = getStoreDisplayName(deal);
+
+  const handleDirectClaimPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      if (directStoreUrl) {
+        Linking.openURL(directStoreUrl).catch(() => { });
+      }
+    },
+    [directStoreUrl]
+  );
+
+  const handleDirectClaimLongPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(label, ToastAndroid.SHORT);
+      } else {
+        Alert.alert(label);
+      }
+    },
+    [isClaimedState, storeDisplayName]
+  );
 
   return (
     <Animated.View
@@ -569,8 +729,29 @@ function BannerCardComponent({
               platform={deal.platform}
               isNsfw={deal.isNsfw}
               style={StyleSheet.absoluteFill}
-              onError={() => onImageError?.(deal.id)}
+              onError={handleArtError}
             />
+          )}
+          {!isGated && directStoreUrl && !deal.isBundleNotice && (
+            <Pressable
+              onPress={handleDirectClaimPress}
+              onLongPress={handleDirectClaimLongPress}
+              hitSlop={{ top: 7, bottom: 7, left: 7, right: 7 }}
+              style={({ pressed }) => [
+                styles.quickClaimBtn,
+                isClaimedState && styles.quickClaimBtnClaimed,
+                pressed && styles.quickClaimBtnPressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+              accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
+            >
+              {isClaimedState ? (
+                <Ionicons name="checkmark" size={15} color="#D4D4D8" />
+              ) : (
+                <StoreIcon store={hostInfo.isTaskHost ? hostInfo.host : deal.platform} size={13} color="#EDEDEB" />
+              )}
+            </Pressable>
           )}
         </View>
 
@@ -594,7 +775,10 @@ function BannerCardComponent({
               <View style={styles.cardRatingContainer}>
                 <Ionicons name="star" size={10} color="#EDEDEB" style={styles.cardRatingStar} />
                 <Text style={styles.cardRatingRight}>
-                  {ratingPercent}%{deal.reviewScore ? ` ${deal.reviewScore}` : ''}
+                  {ratingPercent}%{(() => {
+                    const cleanReview = cleanReviewScoreLabel(deal.reviewScore, ratingPercent);
+                    return cleanReview ? ` ${cleanReview}` : '';
+                  })()}
                 </Text>
               </View>
             ) : null}
@@ -621,36 +805,10 @@ function BannerCardComponent({
               )}
             </View>
 
-            {isClaimedState ? (
+            {isClaimedState && (
               <View style={styles.claimedRow}>
-                <Ionicons name="checkmark" size={12} color="#8E8E93" />
                 <Text style={styles.claimedPlainText}>Claimed</Text>
               </View>
-            ) : (
-              <Pressable
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  if (isGated) {
-                    setShow18Modal(true);
-                    return;
-                  }
-                  if (onClaim) {
-                    onClaim(deal);
-                    return;
-                  }
-                  const directUrl = deal.giveawayUrl || deal.url || deal.storeUrl;
-                  if (directUrl && Platform.OS === 'web') {
-                    Linking.openURL(directUrl).catch(() => {});
-                  } else {
-                    onPress(deal);
-                  }
-                }}
-                style={styles.stripBtn}
-              >
-                <Text style={styles.stripBtnText}>
-                  {isGated ? 'Tap to view' : Platform.OS === 'web' ? 'Claim ↗' : 'View'}
-                </Text>
-              </Pressable>
             )}
           </View>
         </View>
@@ -674,12 +832,14 @@ function BannerCardComponent({
         </View>
       )}
 
-      <Gate18PlusModal
-        visible={show18Modal}
-        dealId={deal.id}
-        onClose={() => setShow18Modal(false)}
-        onRevealed={() => onPress(deal)}
-      />
+      {show18Modal ? (
+        <Gate18PlusModal
+          visible={show18Modal}
+          dealId={deal.id}
+          onClose={handleClose18Modal}
+          onRevealed={handleRevealed18Modal}
+        />
+      ) : null}
     </Animated.View>
   );
 }
@@ -725,6 +885,35 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
     position: 'relative',
+  },
+  quickClaimBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(12, 12, 15, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 10,
+    ...Platform.select({
+      web: {
+        backdropFilter: 'blur(8px)',
+        WebkitBackdropFilter: 'blur(8px)',
+        cursor: 'pointer',
+      } as any,
+    }),
+  },
+  quickClaimBtnPressed: {
+    transform: [{ scale: 0.92 }],
+    backgroundColor: 'rgba(9, 9, 11, 0.95)',
+  },
+  quickClaimBtnClaimed: {
+    opacity: 0.65,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   posterRatingBadge: {
     position: 'absolute',

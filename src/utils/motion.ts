@@ -1,4 +1,50 @@
+import { useEffect, useState } from 'react';
 import { AccessibilityInfo, Platform } from 'react-native';
+
+let cachedReduceMotion: boolean | null = null;
+const reduceMotionListeners = new Set<(enabled: boolean) => void>();
+let globalListenerInitialized = false;
+
+function ensureGlobalReduceMotionListener() {
+  if (globalListenerInitialized) return;
+  globalListenerInitialized = true;
+  checkIsReduceMotionEnabled().then((val) => {
+    cachedReduceMotion = val;
+    reduceMotionListeners.forEach((l) => l(val));
+  });
+  subscribeToReduceMotion((val) => {
+    cachedReduceMotion = val;
+    reduceMotionListeners.forEach((l) => l(val));
+  });
+}
+
+/**
+ * Shared reduce-motion hook backed by a single app-wide listener.
+ * Avoids allocating per-card async checks and event subscriptions across lists.
+ */
+export function useReduceMotion(): boolean {
+  const [enabled, setEnabled] = useState<boolean>(() => {
+    if (cachedReduceMotion !== null) return cachedReduceMotion;
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.matchMedia) {
+      cachedReduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      return cachedReduceMotion;
+    }
+    return false;
+  });
+
+  useEffect(() => {
+    ensureGlobalReduceMotionListener();
+    if (cachedReduceMotion !== null && cachedReduceMotion !== enabled) {
+      setEnabled(cachedReduceMotion);
+    }
+    reduceMotionListeners.add(setEnabled);
+    return () => {
+      reduceMotionListeners.delete(setEnabled);
+    };
+  }, []);
+
+  return enabled;
+}
 
 /**
  * Crash-safe utility to check reduce motion preference across platforms and engine versions.

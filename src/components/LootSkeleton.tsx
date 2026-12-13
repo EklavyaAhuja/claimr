@@ -12,7 +12,7 @@ import {
   Easing,
 } from 'react-native';
 import { COLORS, RADIUS } from '../theme/theme';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 
 interface ShimmerBoxProps {
   width?: number | string;
@@ -27,39 +27,31 @@ export function ShimmerBox({
   borderRadius = 8,
   style,
 }: ShimmerBoxProps) {
-  const anim = useRef(new Animated.Value(0)).current;
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const anim = useRef(new Animated.Value(0.45)).current;
+  const reduceMotion = useReduceMotion();
 
   useEffect(() => {
-    checkIsReduceMotionEnabled().then(setReduceMotion);
-    return subscribeToReduceMotion(setReduceMotion);
-  }, []);
-
-  useEffect(() => {
-    if (reduceMotion) return;
+    if (reduceMotion) {
+      anim.setValue(0.65);
+      return;
+    }
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(anim, {
           toValue: 1,
-          duration: 1200, // 1.2s loop
-          useNativeDriver: false,
+          duration: 600,
+          useNativeDriver: true,
         }),
         Animated.timing(anim, {
-          toValue: 0,
-          duration: 0,
-          useNativeDriver: false,
+          toValue: 0.45,
+          duration: 600,
+          useNativeDriver: true,
         }),
       ])
     );
     loop.start();
     return () => loop.stop();
   }, [anim, reduceMotion]);
-
-  // Base #141416, shimmer sweep to #26262A
-  const backgroundColor = anim.interpolate({
-    inputRange: [0, 0.5, 1],
-    outputRange: ['#141416', '#26262A', '#141416'],
-  });
 
   return (
     <Animated.View
@@ -68,7 +60,8 @@ export function ShimmerBox({
           width: width as any,
           height: height as any,
           borderRadius,
-          backgroundColor: reduceMotion ? '#18181A' : backgroundColor,
+          backgroundColor: '#222226',
+          opacity: reduceMotion ? 0.65 : anim,
         },
         style,
       ]}
@@ -82,14 +75,9 @@ export function ShimmerBox({
  */
 export function useSkeletonDisplay(loading: boolean, minDuration = 400) {
   const [showSkeleton, setShowSkeleton] = useState(loading);
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const reduceMotion = useReduceMotion();
   const contentFadeAnim = useRef(new Animated.Value(0)).current;
   const mountTimeRef = useRef(Date.now());
-
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setReduceMotion);
-    return subscribeToReduceMotion(setReduceMotion);
-  }, []);
 
   useEffect(() => {
     if (loading) {

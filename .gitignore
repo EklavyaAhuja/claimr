@@ -64,12 +64,14 @@ Thumbs.db
 # ─── IDE & Local Editor Tooling ───────────────────────────────────────────────
 .vscode/
 .idea/
+.claude/
 *.suo
 *.user
 
 # ─── Scratch / Dev notes / Test scripts ───────────────────────────────────────
 fixes.txt
 design.md
+CODEBASE_AUDIT.md
 scratch/
 scratch_*.js
 test_*.js

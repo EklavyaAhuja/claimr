@@ -1,5 +1,5 @@
 // Claimr Web PWA Service Worker (App Shell Cache, Stale-While-Revalidate Feed, Offline Fallback)
-const SHELL_CACHE_NAME = 'claimr-shell-v19';
+const SHELL_CACHE_NAME = 'claimr-shell-v29';
 const FEED_CACHE_NAME = 'claimr-feed-v3';
 
 const APP_SHELL_ASSETS = [
@@ -61,25 +61,60 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // Bypass dev tools, hot updates, and WebSocket debuggers
-  if (url.pathname.includes('hot-update') || url.pathname.includes('_expo/ws') || url.protocol === 'ws:' || url.protocol === 'wss:') {
+  // Bypass localhost / dev tools, hot updates, and WebSocket debuggers so local development is always 100% fresh
+  if (
+    url.hostname === 'localhost' ||
+    url.hostname === '127.0.0.1' ||
+    url.pathname.includes('hot-update') ||
+    url.pathname.includes('_expo/ws') ||
+    url.pathname.includes('.bundle') ||
+    url.protocol === 'ws:' ||
+    url.protocol === 'wss:'
+  ) {
     return;
   }
 
-  // A. API & Proxy Requests: Stale-While-Revalidate with timestamped offline fallback
+  // A. API & Proxy Requests: Cache-First within TTL (avoids redundant serverless hits), then Stale-While-Revalidate
   if (url.pathname.startsWith('/api/proxy') || url.hostname.includes('reddit.com') || url.hostname.includes('gamerpower.com')) {
+    const reqLower = req.url.toLowerCase();
+    const ttlMs = (
+      reqLower.includes('appdetails') ||
+      reqLower.includes('appreviews') ||
+      reqLower.includes('storesearch') ||
+      reqLower.includes('steamspy') ||
+      reqLower.includes('gog.com') ||
+      reqLower.includes('content%2fproducts') ||
+      reqLower.includes('content/products')
+    ) ? 60 * 60 * 1000 : 5 * 60 * 1000;
+
     event.respondWith(
       caches.open(FEED_CACHE_NAME).then(async (cache) => {
         const cachedResponse = await cache.match(req);
 
+        if (cachedResponse) {
+          const cachedAtStr = cachedResponse.headers.get('x-claimr-cached-at');
+          if (cachedAtStr) {
+            const ageMs = Date.now() - Date.parse(cachedAtStr);
+            if (!isNaN(ageMs) && ageMs >= 0 && ageMs < ttlMs) {
+              return cachedResponse;
+            }
+          }
+        }
+
         const fetchPromise = fetch(req)
-          .then((networkResponse) => {
+          .then(async (networkResponse) => {
             if (networkResponse && networkResponse.status === 200) {
-              // Clone and store with a fetched-at timestamp header
-              const headers = new Headers(networkResponse.headers);
-              headers.set('x-claimr-cached-at', new Date().toISOString());
-              const toCache = networkResponse.clone();
-              cache.put(req, toCache).catch(() => {});
+              try {
+                const cloned = networkResponse.clone();
+                const buf = await cloned.arrayBuffer();
+                const headers = new Headers(networkResponse.headers);
+                headers.set('x-claimr-cached-at', new Date().toISOString());
+                await cache.put(req, new Response(buf, {
+                  status: networkResponse.status,
+                  statusText: networkResponse.statusText,
+                  headers,
+                }));
+              } catch {}
             }
             return networkResponse;
           })
@@ -287,7 +322,36 @@ function cleanGameTitleText(raw) {
     .trim();
 }
 
-// Persist incoming push alerts to Cache API so PWA Alerts screen can sync them on launch
+function cleanTitleForMatching(t) {
+  if (!t) return '';
+  return String(t)
+    .toLowerCase()
+    .replace(/\[[^\]]+\]/g, '')
+    .replace(/\([^)]+\)/g, '')
+    .replace(/\b(steam|gog|epicgames|epic|itchio|itch|playstation|xbox|pc|dlc|key|giveaway|free|game|pack|bundle)\b/g, '')
+    .replace(/[^a-z0-9]/gi, '')
+    .trim();
+}
+
+function getCanonicalPlatform(plat) {
+  const s = String(plat || '').toLowerCase();
+  if (s.includes('steam')) return 'steam';
+  if (s.includes('epic')) return 'epic';
+  if (s.includes('gog')) return 'gog';
+  if (/\bitch(?:\.io)?\b/i.test(s)) return 'itch';
+  if (s.includes('ubisoft') || s.includes('uplay')) return 'ubisoft';
+  if (s.includes('stove')) return 'stove';
+  if (s.includes('alienware')) return 'alienware';
+  if (s.includes('prime') || s.includes('amazon')) return 'prime';
+  if (s.includes('playstation') || s.includes('ps4') || s.includes('ps5') || s.includes('psn')) return 'playstation';
+  if (s.includes('xbox')) return 'xbox';
+  if (s.includes('indiegala') || s.includes('gala')) return 'indiegala';
+  return s.replace(/[^a-z0-9]/g, '') || 'pc';
+}
+
+// Persist incoming push alerts to Cache API so PWA Alerts screen can sync them on launch.
+// Also returns { duplicate: boolean } using 7-day normalized title + canonical platform checks
+// (mirroring Android's handleRemoteMessage dedupe).
 async function savePushAlertToCache(data) {
   try {
     const cache = await caches.open('claimr-alerts-cache');
@@ -299,7 +363,21 @@ async function savePushAlertToCache(data) {
       } catch {}
     }
     const id = data.postId ? String(data.postId) : `notif_${Date.now()}`;
-    if (!alerts.some((a) => a.id === id)) {
+    const isAdminManual = Boolean(data.isManualPush) || id.startsWith('custom_');
+    const incomingTitleClean = cleanTitleForMatching(data.gameTitle || data.displayTitle || '');
+    const incomingPlatCanon = getCanonicalPlatform(data.actualHost || data.platform || 'Steam');
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+
+    const isDuplicate = alerts.some((a) => {
+      if (a.id === id) return true;
+      if (isAdminManual || data.isAnnouncement || a.isAnnouncement) return false;
+      const aTitleClean = cleanTitleForMatching(a.title || '');
+      const aPlatCanon = getCanonicalPlatform(a.platform || '');
+      const isRecent = Math.abs(Date.now() - (a.timestamp || 0)) < sevenDaysMs;
+      return Boolean(incomingTitleClean && aTitleClean && incomingTitleClean === aTitleClean && incomingPlatCanon === aPlatCanon && isRecent);
+    });
+
+    if (!isDuplicate) {
       alerts.unshift({
         id: id,
         title: data.gameTitle || data.displayTitle || 'New Freebie Alert',
@@ -307,6 +385,7 @@ async function savePushAlertToCache(data) {
         timestamp: Date.now(),
         platform: data.actualHost || data.platform || 'Steam',
         isLive: true,
+        isAnnouncement: Boolean(data.isAnnouncement),
         actionUrl: data.url,
         coverImage: data.image || undefined,
       });
@@ -318,8 +397,10 @@ async function savePushAlertToCache(data) {
         })
       );
     }
+    return { duplicate: isDuplicate };
   } catch (err) {
     console.warn('[SW] Error caching push alert:', err);
+    return { duplicate: false };
   }
 }
 
@@ -356,17 +437,20 @@ self.addEventListener('push', (event) => {
   const platform = parsed.platform || 'Steam';
   const rawType = (parsed.type || '').toLowerCase();
 
+  const isAnnouncement = Boolean(parsed.isAnnouncement || rawType === 'announcement');
   const gameTitle = stripEmojis(parsed.gameTitle || cleanGameTitleText(rawReddit) || cleanGameTitleText(rawTitle) || 'Free Game');
   const isDirect = isStoreHostUrl(rawUrl);
-  const isTask = resolveIsTask(rawUrl, `${rawReddit} ${rawTitle} ${rawBody}`, parsed.isTask);
-  const actualHost = resolveGiveawayHost(rawUrl, platform, rawReddit || rawTitle);
+  const isTask = isAnnouncement ? false : resolveIsTask(rawUrl, `${rawReddit} ${rawTitle} ${rawBody}`, parsed.isTask);
+  const actualHost = isAnnouncement ? 'Claimr' : resolveGiveawayHost(rawUrl, platform, rawReddit || rawTitle);
 
-  const isDlc = rawType.includes('dlc') || rawReddit.toLowerCase().includes('dlc') || rawTitle.toLowerCase().includes('dlc');
-  const isBeta = rawType.includes('beta') || rawReddit.toLowerCase().includes('beta') || rawTitle.toLowerCase().includes('beta');
+  const isDlc = !isAnnouncement && (rawType.includes('dlc') || rawReddit.toLowerCase().includes('dlc') || rawTitle.toLowerCase().includes('dlc'));
+  const isBeta = !isAnnouncement && (rawType.includes('beta') || rawReddit.toLowerCase().includes('beta') || rawTitle.toLowerCase().includes('beta'));
 
   let displayTitle = '';
-  // If the payload already includes a structured title like "Steam key on Gleam" or "Free on Steam", respect it
-  if (rawTitle.includes(' on ') || rawTitle.startsWith('Free on ') || rawTitle.includes('key on')) {
+  // If the payload is an announcement or already includes a structured title like "Steam key on Gleam" or "Free on Steam", respect it
+  if (isAnnouncement) {
+    displayTitle = stripEmojis(rawTitle || gameTitle || 'Claimr');
+  } else if (rawTitle.includes(' on ') || rawTitle.startsWith('Free on ') || rawTitle.includes('key on')) {
     displayTitle = stripEmojis(rawTitle);
   } else if (!isDirect && isTask) {
     const keyPrefix = (platform && platform.toLowerCase() !== 'pc' && platform.toLowerCase() !== actualHost.toLowerCase())
@@ -383,26 +467,39 @@ self.addEventListener('push', (event) => {
   }
 
   // Display body: Clean game title + Tasks required tag (exact mirror of Android app)
-  let displayBody = gameTitle;
+  let displayBody = isAnnouncement ? stripEmojis(rawBody || gameTitle) : gameTitle;
   if (isTask) {
     if (!displayBody.toLowerCase().includes('task')) {
       displayBody += ' · Tasks required';
     }
   }
 
+  const normTagTitle = cleanTitleForMatching(gameTitle);
+  const normTagPlat = getCanonicalPlatform(actualHost || platform);
+  const isAdminManualPush = Boolean(parsed.isManualPush) || String(parsed.postId || '').startsWith('custom_');
+  const dedupeTag = isAdminManualPush
+    ? `claimr-manual-${parsed.postId || Date.now()}-${Date.now()}`
+    : (!isAnnouncement && normTagTitle && normTagTitle.length >= 2
+      ? `claimr-${normTagTitle}-${normTagPlat}`
+      : (parsed.postId ? `claimr-${parsed.postId}` : 'claimr-deal'));
+
   const notifOptions = {
     body: displayBody,
     icon: parsed.image || '/Icon_Latest.png',
     badge: '/favicon.png',
-    tag: parsed.postId ? `claimr-${parsed.postId}` : 'claimr-deal',
-    renotify: false,
+    tag: dedupeTag,
+    renotify: isAdminManualPush || isAnnouncement,
     data: {
       url: rawUrl,
       postId: parsed.postId,
       dealId: parsed.postId,
       gameTitle: gameTitle,
+      redditTitle: rawReddit || '',
       platform: platform,
+      type: parsed.type || '',
       isTask: isTask,
+      isAnnouncement: isAnnouncement,
+      isManualPush: isAdminManualPush,
       actualHost: actualHost,
       image: parsed.image || '',
       displayTitle: displayTitle,
@@ -413,13 +510,13 @@ self.addEventListener('push', (event) => {
     notifOptions.image = parsed.image;
   }
 
-  event.waitUntil(
-    Promise.all([
-      self.registration.showNotification(displayTitle, notifOptions),
-      savePushAlertToCache(notifOptions.data),
-      notifyOpenClients(notifOptions.data),
-    ])
-  );
+  event.waitUntil((async () => {
+    const { duplicate } = await savePushAlertToCache(notifOptions.data);
+    await self.registration.showNotification(displayTitle, notifOptions);
+    if (!duplicate) {
+      await notifyOpenClients(notifOptions.data);
+    }
+  })());
 });
 
 self.addEventListener('notificationclick', (event) => {

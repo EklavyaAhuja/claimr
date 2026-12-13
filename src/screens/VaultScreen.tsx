@@ -18,9 +18,10 @@ import { COLORS, FONTS, RADIUS } from '../theme/theme';
 import { dealsStore } from '../services/dealsStore';
 import { calculateVaultValue, cleanDisplayTitle } from '../utils/dealUtils';
 import { Deal } from '../models/Deal';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 import { PosterCard } from '../components/UnifiedCards';
 import StoreIcon from '../components/StoreIcon';
+import AnimatedCountUp from '../components/AnimatedCountUp';
 import { VaultSkeleton, useSkeletonDisplay } from '../components/LootSkeleton';
 import { hapticFeedback } from '../utils/haptics';
 
@@ -41,78 +42,62 @@ const VAULT_CHIPS = [
 
 function VaultScreen({
   onDealSelect,
-  isActive,
+  isActive = true,
   onRemoveClaimed,
 }: VaultScreenProps) {
   const insets = useSafeAreaInsets();
-  const [, setStoreVersion] = useState(0);
+  const [storeVersion, setStoreVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [selectedFilter, setSelectedFilter] = useState('All');
-  const [isReduceMotion, setIsReduceMotion] = useState(false);
+  const isReduceMotion = useReduceMotion();
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const pendingUpdateRef = useRef(false);
 
   // Undo Toast State
   const [lastRemovedDeal, setLastRemovedDeal] = useState<Deal | null>(null);
   const [undoToastVisible, setUndoToastVisible] = useState(false);
   const undoTimeoutRef = useRef<any>(null);
 
-  // Subscribe to central dealsStore (Item 1 & 2)
+  // Subscribe to central dealsStore (pause updates while tab is hidden)
   useEffect(() => {
     dealsStore.init().then(() => {
       setLoading(false);
     });
 
     const unsubscribe = dealsStore.subscribe(() => {
+      if (!isActiveRef.current) {
+        pendingUpdateRef.current = true;
+        return;
+      }
       setStoreVersion((v) => v + 1);
       setLoading(false);
     });
 
-    return () => unsubscribe();
-  }, []);
-
-  const vaultItems = dealsStore.getVaultItems(selectedFilter);
-  const allVaultItems = dealsStore.getVaultItems('All');
-  const stats = dealsStore.getStats();
-
-  // Animated money saved counter (900ms ease-out cubic)
-  const targetSaved = stats.vaultValueSaved;
-  const [displaySaved, setDisplaySaved] = useState(0);
-  const currentSavedRef = useRef(0);
-
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setIsReduceMotion);
-    return subscribeToReduceMotion(setIsReduceMotion);
-  }, []);
-
-  useEffect(() => {
-    const startVal = currentSavedRef.current;
-    if (Math.abs(targetSaved - startVal) < 0.01) return;
-
-    if (isReduceMotion) {
-      setDisplaySaved(targetSaved);
-      currentSavedRef.current = targetSaved;
-      return;
-    }
-
-    const startTime = Date.now();
-    const duration = 900; // 900ms ease-out cubic
-
-    const step = () => {
-      const elapsed = Date.now() - startTime;
-      const progress = Math.min(1, elapsed / duration);
-      const factor = 1 - Math.pow(1 - progress, 3);
-      const current = startVal + (targetSaved - startVal) * factor;
-      setDisplaySaved(current);
-
-      if (progress < 1) {
-        requestAnimationFrame(step);
-      } else {
-        currentSavedRef.current = targetSaved;
-        setDisplaySaved(targetSaved);
-      }
+    return () => {
+      unsubscribe();
+      if (undoTimeoutRef.current) clearTimeout(undoTimeoutRef.current);
     };
+  }, []);
 
-    requestAnimationFrame(step);
-  }, [targetSaved, isReduceMotion]);
+  useEffect(() => {
+    if (isActive && pendingUpdateRef.current) {
+      pendingUpdateRef.current = false;
+      setStoreVersion((v) => v + 1);
+      setLoading(false);
+    }
+  }, [isActive]);
+
+  const vaultItems = useMemo(
+    () => dealsStore.getVaultItems(selectedFilter),
+    [selectedFilter, storeVersion]
+  );
+  const allVaultItems = useMemo(
+    () => dealsStore.getVaultItems('All'),
+    [storeVersion]
+  );
+  const stats = useMemo(() => dealsStore.getStats(), [storeVersion]);
+  const targetSaved = stats.vaultValueSaved;
 
   const handleImageError = useCallback((id: string) => {}, []);
 
@@ -155,40 +140,52 @@ function VaultScreen({
   }, [lastRemovedDeal]);
 
   // "Avg per game" = total saved / number of claimed games that have a real price
-  const avgPerGame = useMemo(() => {
+  const avgPerGameValue = useMemo(() => {
     const realPriceGames = allVaultItems.filter((d) => {
       if (!d.worth || d.isEstimated) return false;
       const num = parseFloat(d.worth.replace(/[^0-9.]/g, ''));
       return !isNaN(num) && num > 0;
     });
-    if (realPriceGames.length === 0) return '0.00';
-    return (displaySaved / realPriceGames.length).toFixed(2);
-  }, [allVaultItems, displaySaved]);
+    if (realPriceGames.length === 0) return 0;
+    return targetSaved / realPriceGames.length;
+  }, [allVaultItems, targetSaved]);
 
   // Key extractor and item renderer callbacks (must be declared before any conditional return)
   const keyExtractor = useCallback((item: Deal) => item.id, []);
+
+  const handlePressVaultItem = useCallback(
+    (deal: Deal) => {
+      onDealSelect?.(deal);
+    },
+    [onDealSelect]
+  );
+
+  const handleLongPressVaultItem = useCallback(
+    (deal: Deal) => {
+      hapticFeedback.light();
+      Alert.alert(
+        'Remove from Vault',
+        `Remove "${cleanDisplayTitle(deal.title)}" from your Vault?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Remove',
+            style: 'destructive',
+            onPress: () => handleDeleteDeal(deal),
+          },
+        ]
+      );
+    },
+    [handleDeleteDeal]
+  );
 
   const renderVaultItem = useCallback(
     ({ item, index }: { item: Deal; index: number }) => (
       <View style={[styles.gridItem, index % 2 === 0 ? { paddingRight: 6 } : { paddingLeft: 6 }]}>
         <PosterCard
           deal={item}
-          onPress={(deal) => onDealSelect?.(deal)}
-          onLongPress={(deal) => {
-            hapticFeedback.light();
-            Alert.alert(
-              'Remove from Vault',
-              `Remove "${cleanDisplayTitle(deal.title)}" from your Vault?`,
-              [
-                { text: 'Cancel', style: 'cancel' },
-                {
-                  text: 'Remove',
-                  style: 'destructive',
-                  onPress: () => handleDeleteDeal(deal),
-                },
-              ]
-            );
-          }}
+          onPress={handlePressVaultItem}
+          onLongPress={handleLongPressVaultItem}
           isClaimed={true}
           isVault={true}
           showRating={true}
@@ -198,7 +195,94 @@ function VaultScreen({
         />
       </View>
     ),
-    [onDealSelect, handleDeleteDeal, handleImageError]
+    [handlePressVaultItem, handleLongPressVaultItem, handleImageError]
+  );
+
+  // Memoized ListHeaderComponent so FlashList doesn't unmount/re-render header unnecessarily
+  const headerElement = useMemo(
+    () => (
+      <View style={styles.header}>
+        {/* Top Label with Dot */}
+        <View style={styles.topLabelRow}>
+          <View style={styles.dot} />
+          <Text style={styles.topLabel}>MONEY SAVED</Text>
+        </View>
+
+        {/* Giant Number (.big) with isolated AnimatedCountUp */}
+        <AnimatedCountUp
+          value={targetSaved}
+          prefix="$"
+          decimals={2}
+          duration={900}
+          reduceMotion={isReduceMotion}
+          style={styles.bigNumber}
+        />
+        <Text style={styles.subtitle}>What you've claimed, and what it would have cost.</Text>
+
+        {/* 3-Column Stats Grid (.stats) */}
+        <View style={styles.statsGrid}>
+          <View style={styles.statCol}>
+            <Text style={styles.statLabel}>CLAIMED</Text>
+            <Text style={styles.statValue}>{stats.totalClaimedVault}</Text>
+          </View>
+          <View style={[styles.statCol, styles.statColDivided]}>
+            <Text style={styles.statLabel}>SAVED</Text>
+            <AnimatedCountUp
+              value={targetSaved}
+              prefix="$"
+              decimals={2}
+              duration={900}
+              reduceMotion={isReduceMotion}
+              style={[styles.statValue, { color: '#EDEDEB' }]}
+            />
+          </View>
+          <View style={[styles.statCol, styles.statColDivided]}>
+            <Text style={styles.statLabel}>AVG PER GAME</Text>
+            <AnimatedCountUp
+              value={avgPerGameValue}
+              prefix="$"
+              decimals={2}
+              duration={900}
+              reduceMotion={isReduceMotion}
+              style={styles.statValue}
+            />
+          </View>
+        </View>
+
+        {/* Plain text filter tabs with a 1px underline on active */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chipsScroll}
+        >
+          {VAULT_CHIPS.map((chip) => {
+            const isChipActive = selectedFilter === chip.id;
+            return (
+              <Pressable
+                key={chip.id}
+                onPress={() => {
+                  hapticFeedback.selection();
+                  setSelectedFilter(chip.id);
+                }}
+                style={[styles.plainTab, isChipActive && styles.plainTabActive]}
+              >
+                {chip.store && (
+                  <StoreIcon
+                    store={chip.store}
+                    size={12}
+                    color={isChipActive ? '#EDEDEB' : '#86868B'}
+                  />
+                )}
+                <Text style={[styles.plainTabText, isChipActive && styles.plainTabTextActive]}>
+                  {chip.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+    ),
+    [targetSaved, stats.totalClaimedVault, avgPerGameValue, selectedFilter, isReduceMotion]
   );
 
   // Skeleton Loader with 400ms min display (Item 4)
@@ -208,70 +292,6 @@ function VaultScreen({
     return <VaultSkeleton />;
   }
 
-  const renderHeader = () => (
-    <View style={styles.header}>
-      {/* Top Label with Dot */}
-      <View style={styles.topLabelRow}>
-        <View style={styles.dot} />
-        <Text style={styles.topLabel}>MONEY SAVED</Text>
-      </View>
-
-      {/* Giant Number (.big) with Animated count-up */}
-      <Text style={styles.bigNumber}>${displaySaved.toFixed(2)}</Text>
-      <Text style={styles.subtitle}>What you've claimed, and what it would have cost.</Text>
-
-      {/* 3-Column Stats Grid (.stats) */}
-      <View style={styles.statsGrid}>
-        <View style={styles.statCol}>
-          <Text style={styles.statLabel}>CLAIMED</Text>
-          <Text style={styles.statValue}>{stats.totalClaimedVault}</Text>
-        </View>
-        <View style={[styles.statCol, styles.statColDivided]}>
-          <Text style={styles.statLabel}>SAVED</Text>
-          <Text style={[styles.statValue, { color: '#EDEDEB' }]}>
-            ${displaySaved.toFixed(2)}
-          </Text>
-        </View>
-        <View style={[styles.statCol, styles.statColDivided]}>
-          <Text style={styles.statLabel}>AVG PER GAME</Text>
-          <Text style={styles.statValue}>${avgPerGame}</Text>
-        </View>
-      </View>
-
-      {/* Plain text filter tabs with a 1px underline on active */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.chipsScroll}
-      >
-        {VAULT_CHIPS.map((chip) => {
-          const isChipActive = selectedFilter === chip.id;
-          return (
-            <Pressable
-              key={chip.id}
-              onPress={() => {
-                hapticFeedback.selection();
-                setSelectedFilter(chip.id);
-              }}
-              style={[styles.plainTab, isChipActive && styles.plainTabActive]}
-            >
-              {chip.store && (
-                <StoreIcon
-                  store={chip.store}
-                  size={12}
-                  color={isChipActive ? '#EDEDEB' : '#86868B'}
-                />
-              )}
-              <Text style={[styles.plainTabText, isChipActive && styles.plainTabTextActive]}>
-                {chip.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </ScrollView>
-    </View>
-  );
-
   return (
     <Animated.View style={[styles.container, { opacity: contentFadeAnim }]}>
       <FlashList
@@ -280,7 +300,7 @@ function VaultScreen({
         getItemType={(item: Deal) => item.type || 'full_game'}
         numColumns={2}
         contentContainerStyle={[styles.listContent, { paddingTop: insets.top + 6 }]}
-        ListHeaderComponent={renderHeader()}
+        ListHeaderComponent={headerElement}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         renderItem={renderVaultItem}

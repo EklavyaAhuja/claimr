@@ -11,9 +11,31 @@ const ALLOWED_DOMAINS = [
   'steamcommunity.com',
   'akamaihd.net',
   'epicgames.com',
+  'egs-platform-service.store.epicgames.com',
   'epicgames.dev',
   'gamerpower.com',
   'steamspy.com',
+  'alienwarearena.com',
+  'gaming.lenovo.com',
+  'lenovo.com',
+  'freetokeep.gg',
+  'onstove.com',
+  'queue-it.net',
+  'givee.club',
+  'gleam.io',
+  'steelseries.com',
+  'keyhub.com',
+  'itch.io',
+  'gog.com',
+  'indiegala.com',
+  'simplo.gg',
+  'opiumpulses.com',
+  'grabfreegame.com',
+  'humblebundle.com',
+  'fanatical.com',
+  'greenmangaming.com',
+  'ubisoft.com',
+  'ea.com',
 ];
 
 const MAX_RESPONSE_SIZE = 5 * 1024 * 1024; // 5 MB cap
@@ -109,6 +131,24 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method Not Allowed. Proxy supports GET and POST only.' });
   }
 
+  // 1b. Enforce Origin / Referer protection for browser requests (allow native apps without Origin)
+  const originHeader = req.headers?.origin || '';
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).hostname.toLowerCase();
+      const isAllowedOrigin =
+        originHost === 'claimr-app.vercel.app' ||
+        originHost.endsWith('.vercel.app') ||
+        originHost === 'localhost' ||
+        originHost === '127.0.0.1';
+      if (!isAllowedOrigin) {
+        return res.status(403).json({ error: 'Origin not permitted.' });
+      }
+    } catch {
+      return res.status(403).json({ error: 'Invalid origin.' });
+    }
+  }
+
   // 2. In-memory IP Rate Limiting
   const clientIp =
     req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
@@ -147,13 +187,15 @@ export default async function handler(req, res) {
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
+    const timeout = setTimeout(() => controller.abort(), 5500);
 
     // 6. Forward request with clean headers and redirect validation
+    const isReddit = parsedTarget.hostname.includes('reddit.com');
     const forwardHeaders = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      'Accept': 'application/json, text/plain, */*',
+      'User-Agent': isReddit
+        ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Claimr/1.3.0'
+        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      'Accept': 'application/json, application/xml, text/xml, text/plain, */*',
     };
     if (req.headers && req.headers['content-type']) {
       forwardHeaders['Content-Type'] = req.headers['content-type'];
@@ -175,38 +217,55 @@ export default async function handler(req, res) {
     let responseBuffer = null;
 
     if (parsedTarget.hostname.includes('epicgames.com')) {
-      const nativeRes = await doNativeRequest(parsedTarget, fetchOpts, 9000);
+      const nativeRes = await doNativeRequest(parsedTarget, fetchOpts, 5500);
       responseStatus = nativeRes.status;
       contentType = (nativeRes.headers['content-type'] || 'application/json');
       responseBuffer = nativeRes.buffer;
     } else {
-      let response = await fetch(parsedTarget.toString(), fetchOpts);
+      let currentUrl = parsedTarget;
+      let response;
+      let redirectCount = 0;
+      const MAX_REDIRECTS = 5;
 
-      // Prevent open redirect bypass: validate Location against ALLOWED_DOMAINS
-      if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const redirectLocation = response.headers.get('location');
-        if (redirectLocation) {
-          const redirectUrl = new URL(redirectLocation, parsedTarget);
-          const isAllowedRedirect = ALLOWED_DOMAINS.some(
-            (host) => redirectUrl.hostname === host || redirectUrl.hostname.endsWith('.' + host)
-          );
-          if (!isAllowedRedirect) {
-            clearTimeout(timeout);
-            return res.status(403).json({
-              error: `Redirect to unauthorized host '${redirectUrl.hostname}' is blocked.`,
-            });
+      while (redirectCount <= MAX_REDIRECTS) {
+        response = await fetch(currentUrl.toString(), fetchOpts);
+
+        // Prevent open redirect bypass: validate Location against ALLOWED_DOMAINS
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          const redirectLocation = response.headers.get('location');
+          if (redirectLocation && redirectCount < MAX_REDIRECTS) {
+            let redirectUrl;
+            try {
+              redirectUrl = new URL(redirectLocation, currentUrl);
+            } catch {
+              break;
+            }
+            const isAllowedRedirect = ALLOWED_DOMAINS.some(
+              (host) => redirectUrl.hostname === host || redirectUrl.hostname.endsWith('.' + host)
+            );
+            if (!isAllowedRedirect) {
+              clearTimeout(timeout);
+              res.setHeader('Access-Control-Allow-Origin', '*');
+              res.setHeader('Access-Control-Expose-Headers', 'Location');
+              res.setHeader('Location', redirectLocation);
+              return res.status(200).json({
+                redirect: true,
+                status: response.status,
+                location: redirectLocation,
+              });
+            }
+            currentUrl = redirectUrl;
+            redirectCount++;
+            continue;
           }
-          response = await fetch(redirectUrl.toString(), {
-            ...fetchOpts,
-            redirect: 'error',
-          });
         }
+        break;
       }
 
-      if (response.status === 403) {
+      if (response && response.status === 403) {
         // Fallback to native https
         try {
-          const nativeRes = await doNativeRequest(parsedTarget, fetchOpts, 9000);
+          const nativeRes = await doNativeRequest(currentUrl, fetchOpts, 5500);
           responseStatus = nativeRes.status;
           contentType = (nativeRes.headers['content-type'] || 'application/json');
           responseBuffer = nativeRes.buffer;
@@ -231,10 +290,26 @@ export default async function handler(req, res) {
       return res.status(413).json({ error: 'Payload Too Large. Response exceeds 5 MB cap.' });
     }
 
-    // 8. Set sensible caching & security headers (do NOT forward set-cookie)
+    // 8. Set tiered CDN caching & security headers (do NOT forward set-cookie)
+    const targetLower = parsedTarget.toString().toLowerCase();
+    let cacheControl = 'public, s-maxage=300, stale-while-revalidate=600';
+    if (responseStatus >= 400) {
+      cacheControl = 'public, s-maxage=60, stale-while-revalidate=60';
+    } else if (
+      targetLower.includes('steampowered.com/api/appdetails') ||
+      targetLower.includes('steampowered.com/appreviews') ||
+      targetLower.includes('steampowered.com/api/storesearch') ||
+      targetLower.includes('steamspy.com/api.php') ||
+      targetLower.includes('api.gog.com/products') ||
+      targetLower.includes('store-content-ipv4.ak.epicgames.com') ||
+      targetLower.includes('steamstatic.com')
+    ) {
+      cacheControl = 'public, s-maxage=3600, stale-while-revalidate=86400';
+    }
+
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, s-maxage=120, stale-while-revalidate=300');
+    res.setHeader('Cache-Control', cacheControl);
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     return res.status(responseStatus).send(responseBuffer);

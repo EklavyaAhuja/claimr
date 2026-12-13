@@ -2,6 +2,10 @@ import { Platform } from 'react-native';
 import { Deal } from '../models/Deal';
 import { expiredFeedService } from '../services/ExpiredFeedService';
 
+const ITCH_CONFIG = {
+  MIN_ORIGINAL_PRICE: 5.0,
+};
+
 /**
  * Computes the exact UTC ISO expiry date string for Epic Games' weekly Thursday giveaway.
  * Epic giveaways run Thursday 15:00:00 UTC (8:30 PM IST) to Thursday 15:00:00 UTC.
@@ -10,13 +14,12 @@ export function getEpicWeeklyExpiry(referenceDateMs: number = Date.now()): strin
   const d = new Date(referenceDateMs);
   const currentDay = d.getUTCDay(); // 0 is Sunday, 4 is Thursday
   const currentHour = d.getUTCHours();
-  const currentMin = d.getUTCMinutes();
 
   let daysUntilThursday = (4 - currentDay + 7) % 7;
   // If today is Thursday:
   if (daysUntilThursday === 0) {
-    // If it's already past 15:00 UTC on Thursday, the current giveaway ends NEXT Thursday (7 days later)
-    if (currentHour > 15 || (currentHour === 15 && currentMin > 0)) {
+    // Epic weekly promotions change strictly at 16:00:00 UTC on Thursday!
+    if (currentHour >= 16) {
       daysUntilThursday = 7;
     }
   }
@@ -25,28 +28,28 @@ export function getEpicWeeklyExpiry(referenceDateMs: number = Date.now()): strin
     d.getUTCFullYear(),
     d.getUTCMonth(),
     d.getUTCDate() + daysUntilThursday,
-    15, 0, 0, 0
+    16, 0, 0, 0
   ));
   return expiry.toISOString();
 }
 
 /**
  * Normalizes any Epic Games end date (PC or Mobile) so that:
- * 1. If it has a date (e.g. from GamerPower "2026-10-22 23:59:00"), the time is corrected to 15:00:00.000Z (8:30 PM IST).
- * 2. If it is null/undefined/N/A, it is assigned the current Epic weekly Thursday 15:00 UTC expiry.
+ * 1. If it has a date (e.g. from GamerPower "2026-10-22 23:59:00"), the time is aligned to 16:00:00.000Z.
+ * 2. If it is null/undefined/N/A, returns null (never invent a fake future Thursday timer).
  */
-export function normalizeEpicEndDate(rawDate?: string | null): string {
+export function normalizeEpicEndDate(rawDate?: string | null): string | null {
   if (!rawDate || rawDate.trim() === '' || rawDate.toUpperCase() === 'N/A') {
-    return getEpicWeeklyExpiry();
+    return null;
   }
   const match = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (match) {
     const year = parseInt(match[1], 10);
     const month = parseInt(match[2], 10) - 1;
     const day = parseInt(match[3], 10);
-    return new Date(Date.UTC(year, month, day, 15, 0, 0, 0)).toISOString();
+    return new Date(Date.UTC(year, month, day, 16, 0, 0, 0)).toISOString();
   }
-  return getEpicWeeklyExpiry();
+  return null;
 }
 
 /**
@@ -70,11 +73,11 @@ export function parseDateToMs(dateStr?: string | null): number {
   }
   try {
     let normalized = trimmed;
-    
+
     // Check if the date string is a placeholder (ending in 23:59:00, 23:59:59, or 00:00:00)
     // We match this regardless of whether there is an offset/timezone suffix at the end (like Z or +00:00)
     const isPlaceholder = /[\sT](?:23:59:00|23:59:59|00:00:00)/.test(normalized);
-    
+
     if (isPlaceholder) {
       const match = normalized.match(/^(\d{4})-(\d{2})-(\d{2})[\sT](\d{2}):(\d{2}):(\d{2})/);
       if (match) {
@@ -130,26 +133,69 @@ export const isDealExpired = (deal?: Deal | null): boolean => {
   if (deal.isExpired === true) return true;
   if (deal.expiryStatus === 'EXPIRED') return true;
 
+  // Free-to-play, free weekend, trial, or delisted titles must never appear
+  if (isFreeToPlayOrTrial(deal)) {
+    return true;
+  }
+
+  // Low-quality / non-qualifying itch.io giveaways must never appear
+  if (isLowQualityItchDeal(deal)) {
+    return true;
+  }
+
+  // Check Reddit link flair text directly
+  const anyDeal = deal as any;
+  const flair = (deal.flair || anyDeal.link_flair_text || '').toLowerCase();
+  if (
+    flair.includes('expired') ||
+    flair.includes('ended') ||
+    flair.includes('out of keys') ||
+    flair.includes('dead') ||
+    flair.includes('rule violation') ||
+    flair.includes('rule break') ||
+    flair.includes('free to play') ||
+    flair.includes('f2p') ||
+    flair.includes('always free') ||
+    flair.includes('delisted') ||
+    flair.includes('weekend')
+  ) {
+    return true;
+  }
+
+  const pubTime = deal.publishedAt || deal.createdAt;
+
   // Check ExpiredFeedService (flair:Expired on FGF Reddit cross-matched by ID, title, and Steam ID)
   if (expiredFeedService.isExpired(deal)) {
     return true;
   }
 
   // Check current price: If current price is not 0 (not Free, not $0, not 0), then it's expired or fake
-  // ONLY for direct storefront deals where the user claims directly on that store!
-  // Third-party key giveaways (Legion Gaming, Alienware, Gleam, etc.) give keys for paid Steam games,
-  // so the retail price on Steam does not mean the third-party giveaway has expired.
-  const isDirectStoreDeal =
-    (deal.url || '').toLowerCase().includes('steampowered.com') ||
-    (deal.url || '').toLowerCase().includes('epicgames.com');
+  // ONLY for direct storefront claims (e.g. directly on Steam / Epic Store without third-party tasks/keys)
+  const isTaskOrThirdParty = deal.isEntryRequired || deal.claimMethod === 'tasks';
+  const urlCombined = `${deal.url || ''} ${deal.giveawayUrl || ''} ${deal.storeUrl || ''} ${deal.platform || ''}`.toLowerCase();
+  const isThirdPartyHost =
+    urlCombined.includes('alienwarearena.com') ||
+    urlCombined.includes('gaming.lenovo.com') ||
+    urlCombined.includes('lenovo.com') ||
+    urlCombined.includes('gleam.io') ||
+    urlCombined.includes('givee.club') ||
+    urlCombined.includes('steelseries.com') ||
+    urlCombined.includes('keyhub.com') ||
+    urlCombined.includes('grabfreegame.com') ||
+    urlCombined.includes('simplo.gg') ||
+    urlCombined.includes('opiumpulses.com') ||
+    urlCombined.includes('giveaway.su');
+
+  const isDirectStoreDeal = !isTaskOrThirdParty && !isThirdPartyHost && (urlCombined.includes('steampowered.com') || urlCombined.includes('epicgames.com'));
+
   if (isDirectStoreDeal && deal.currentPrice) {
     const p = deal.currentPrice.toLowerCase().trim();
-    if (p && p !== 'free' && p !== '$0' && p !== '$0.00' && p !== '0' && p !== '0.00' && p !== 'free to play') {
+    if (p && p !== 'free' && p !== '$0' && p !== '$0.00' && p !== '0' && p !== '0.00') {
       const match = p.match(/(\d+[.,]?\d*)/);
       if (match) {
         const numeric = parseFloat(match[1].replace(',', '.'));
         if (numeric > 0) {
-          return true; // Non-zero price means promotion ended!
+          return true; // Non-zero price means direct store promotion ended!
         }
       }
     }
@@ -157,52 +203,44 @@ export const isDealExpired = (deal?: Deal | null): boolean => {
 
   // Check date string expiry
   const dateStr = deal.expiresAt || deal.endDate;
+  const isEpic = (deal.platform || '').toLowerCase().includes('epic') || (deal.url || '').toLowerCase().includes('epicgames.com');
+  const isNa = !dateStr || dateStr.toUpperCase() === 'N/A' || dateStr.trim() === '';
+
   if (
     dateStr &&
-    dateStr.toUpperCase() !== 'N/A' &&
+    !isNa &&
     !dateStr.toUpperCase().includes('PERMANENT') &&
     !dateStr.toUpperCase().includes('NO EXP')
   ) {
-    const endTime = parseDateToMs(dateStr);
+    const effectiveDateStr = isEpic ? (normalizeEpicEndDate(dateStr) || dateStr) : dateStr;
+    const endTime = parseDateToMs(effectiveDateStr);
     if (!isNaN(endTime) && endTime <= Date.now()) {
       return true;
     }
   }
 
-  // Check title markers and known expired drops
-  const t = (deal.title || '').toLowerCase();
-  const c = ((deal as any).cleanTitle || '').toLowerCase();
-  const plat = (deal.platform || '').toLowerCase();
-  const urlLower = (deal.url || deal.giveawayUrl || deal.storeUrl || '').toLowerCase();
-
-  // Filter out ancient stale itch.io and IndieGala drops given fake ending-today dates
-  const isItchOrIndieGala = plat.includes('itch') || plat.includes('indiegala') || urlLower.includes('itch.io') || urlLower.includes('indiegala');
-  if (isItchOrIndieGala) {
-    if (
-      t.includes('cherophobia') ||
-      t.includes('lord and savior') ||
-      t.includes('game dev simulator') ||
-      t.includes('roseblight') ||
-      t.includes('project malice') ||
-      t.includes('buckler') ||
-      t.includes('solace inc') ||
-      t.includes('ancient evil') ||
-      t.includes('last room') ||
-      t.includes('best plumber') ||
-      t.includes('sausage hunter') ||
-      t.includes('battle ram') ||
-      t.includes('leaper') ||
-      t.includes('my darkest witch')
-    ) {
+  // Epic Games weekly giveaways without a verified future end date expire 7 days after publication
+  if (isEpic && isNa) {
+    const pubTime = deal.publishedAt || deal.createdAt;
+    if (pubTime && typeof pubTime === 'number') {
+      const ageDays = (Date.now() - pubTime) / (1000 * 60 * 60 * 24);
+      if (ageDays > 7) {
+        return true;
+      }
+    } else {
+      // If an Epic giveaway has no end date and no publication date, it is stale
       return true;
     }
   }
 
-  // Check staleness by published date: giveaways published > 60 days ago with near-term or today end dates
-  const pubTime = deal.publishedAt || deal.createdAt;
+  // Check staleness by published date: keep IndieGala active; expire stale >25d itch.io deals
+  const plat = (deal.platform || '').toLowerCase();
+  const urlLower = (deal.url || deal.giveawayUrl || deal.storeUrl || '').toLowerCase();
+  const isItchOnly = plat.includes('itch') || urlLower.includes('itch.io');
+
   if (pubTime && typeof pubTime === 'number') {
     const ageDays = (Date.now() - pubTime) / (1000 * 60 * 60 * 24);
-    if (isItchOrIndieGala && ageDays > 25) {
+    if (isItchOnly && ageDays > 25) {
       return true;
     }
     if (ageDays > 60 && dateStr && !dateStr.toUpperCase().includes('PERMANENT')) {
@@ -210,40 +248,22 @@ export const isDealExpired = (deal?: Deal | null): boolean => {
     }
   }
 
-  if (
-    t.includes('fireside feelings') ||
-    c.includes('fireside feelings') ||
-    t.includes('fireside_feelings') ||
-    t.includes('pony island') ||
-    c.includes('pony island') ||
-    t.includes('pony_island') ||
-    t.includes('blair witch') ||
-    c.includes('blair witch') ||
-    t.includes('for honor') ||
-    c.includes('for honor') ||
-    t.includes('survivor starter pack') ||
-    c.includes('survivor starter pack') ||
-    t.includes('dead frontier') ||
-    c.includes('dead frontier') ||
-    (t.includes('survivor') && (plat.includes('steam') || urlLower.includes('steam'))) ||
-    deal.id === '1x2c8f2' ||
-    deal.id === '1x1qq4d' ||
-    deal.id === 't3_1x1qq4d' ||
-    deal.id === '1x026p2' ||
-    deal.id === 't3_1x026p2' ||
-    (deal.url && (deal.url.includes('2990600') || deal.url.includes('405640') || deal.url.includes('1092660'))) ||
-    (deal.giveawayUrl && (deal.giveawayUrl.includes('2990600') || deal.giveawayUrl.includes('405640') || deal.giveawayUrl.includes('1092660'))) ||
-    (deal.storeUrl && (deal.storeUrl.includes('2990600') || deal.storeUrl.includes('405640') || deal.storeUrl.includes('1092660')))
-  ) {
-    return true;
-  }
-
+  // Check generic post title markers added by users/moderators
+  const t = String(deal.title || '').toLowerCase();
   if (t.includes('[expired]') || t.includes('(expired)') || t.includes('expired:')) {
     return true;
   }
 
   return false;
 };
+
+/**
+ * Dynamically checks third-party key giveaway hosts (Alienware Arena, Lenovo Legion, Gleam, Givee, SteelSeries, Keyhub)
+ * to determine whether keys are depleted or the campaign has ended.
+ */
+export async function checkGiveawayHostExpiry(rawUrl?: string | null): Promise<boolean> {
+  return expiredFeedService.checkGiveawayHostExpiry(rawUrl);
+}
 
 /**
  * Returns a human-readable countdown string for the time remaining.
@@ -255,9 +275,9 @@ export const getTimeLeft = (endDate: string | null | undefined, platform?: strin
   }
 
   const isEpic = !!(platform && (platform.toLowerCase().includes('epic') || platform.toLowerCase().includes('epic games')));
-  const effectiveEndDate = isEpic ? normalizeEpicEndDate(endDate) : endDate;
+  const endTime = parseDateToMs(endDate);
+  if (isNaN(endTime)) return "No expiry";
 
-  const endTime = parseDateToMs(effectiveEndDate);
   const now = Date.now();
   const diffMs = endTime - now;
 
@@ -325,6 +345,107 @@ export function isStoreHost(giveawayUrl?: string | null): boolean {
   return STORE_DOMAINS.some((domain) => hostname === domain || hostname.endsWith('.' + domain));
 }
 
+/**
+ * Identifies the specific, clearly known PC storefront for a deal (e.g. steam, epic, gog, itch).
+ * Returns null if the storefront is generic or unspecified (e.g. generic PC / unknown giveaway).
+ */
+export function getKnownStore(deal: any): string | null {
+  if (!deal) return null;
+  const urls = [
+    deal.url,
+    deal.storeUrl,
+    deal.giveawayUrl,
+    deal.openGiveawayUrl,
+    deal.open_giveaway_url,
+    deal.directStoreUrl,
+  ].filter(Boolean).join(' ').toLowerCase();
+
+  const plat = [
+    deal.platform || '',
+    ...(Array.isArray(deal.platforms) ? deal.platforms : []),
+    deal.entrySiteLabel || '',
+  ].join(' ').toLowerCase();
+
+  const allText = `${urls} ${plat} ${deal.instructions || ''} ${deal.description || ''} ${deal.title || ''}`.toLowerCase();
+
+  // 1. External key drop hosts and giveaway platforms take highest priority to avoid misclassifying as destination store (e.g. Steam)
+  if (urls.includes('alienwarearena.com') || allText.includes('alienware') || allText.includes('arena reward points') || /\b\d+\s*arp\b/i.test(allText) || /\baw-\d+\b/i.test(allText)) return 'alienware';
+  if (urls.includes('indiegala.com') || allText.includes('indiegala')) return 'indiegala';
+  if (urls.includes('gaming.lenovo.com') || allText.includes('lenovo legion') || allText.includes('gaming.lenovo')) return 'lenovo';
+  if (urls.includes('steelseries.com') || allText.includes('steelseries')) return 'steelseries';
+  if (urls.includes('onstove.com') || allText.includes('stove') || allText.includes('smilegate')) return 'stove';
+  if (urls.includes('gaming.amazon') || urls.includes('primegaming') || allText.includes('prime gaming') || allText.includes('amazon prime') || isPrimeDeal(deal)) return 'prime';
+  if (urls.includes('itch.io') || /\bitch(?:\.io)?\b/i.test(plat)) return 'itch';
+  if (plat === 'vr' || plat.includes('vr') || allText.includes('(rift)') || urls.includes('oculus.com')) return 'vr';
+
+  // 2. Direct storefront URLs take second priority
+  if (urls.includes('epicgames.com') || isEpicMobileDeal(deal)) return 'epic';
+  if (urls.includes('gog.com')) return 'gog';
+  if (urls.includes('steampowered.com') || urls.includes('steamcommunity.com')) return 'steam';
+  if (urls.includes('ubisoft.com') || urls.includes('ubi.com')) return 'ubisoft';
+  if (urls.includes('ea.com') || urls.includes('origin.com')) return 'ea';
+  if (urls.includes('battle.net') || urls.includes('blizzard.com')) return 'battlenet';
+
+  // 3. Explicit platform tags
+  if (/\bepic(?:\s*games)?\b/i.test(plat)) return 'epic';
+  if (/\bgog\b/i.test(plat)) return 'gog';
+  if (/\bsteam\b/i.test(plat)) return 'steam';
+  if (/\bubisoft\b/i.test(plat)) return 'ubisoft';
+  if (/\b(origin|ea app)\b/i.test(plat)) return 'ea';
+  if (/\bbattle\.?net\b/i.test(plat)) return 'battlenet';
+
+  // 4. Fallback: if no direct store was detected and deal has a steamAppId and no conflicting store
+  if (deal.steamAppId && !plat.includes('mobile') && !plat.includes('epic') && !plat.includes('itch') && !plat.includes('vr')) return 'steam';
+
+  return null;
+}
+
+/**
+ * Canonical user-facing display name for a deal's store/source.
+ * E.g. "Steam", "Epic Games", "GOG", "itch.io", "Alienware Arena", "Stove", "Prime Gaming".
+ */
+export function getStoreDisplayName(dealOrPlatform?: any): string {
+  if (!dealOrPlatform) return 'Game';
+  let p = '';
+  let deal: any = null;
+  if (typeof dealOrPlatform === 'object') {
+    deal = dealOrPlatform;
+    if (isPrimeDeal(deal)) {
+      return 'Prime Gaming';
+    }
+    p = `${deal.entrySiteLabel || ''} ${deal.platform || ''} ${deal.source || ''} ${deal.instructions || ''} ${deal.title || ''} ${deal.url || ''} ${deal.giveawayUrl || ''}`.toLowerCase();
+  } else {
+    p = String(dealOrPlatform).toLowerCase();
+  }
+  if (p.includes('prime') || p.includes('amazon')) return 'Prime Gaming';
+  if (
+    deal?.entrySiteLabel?.toLowerCase().includes('alienware') ||
+    deal?.platform?.toLowerCase().includes('alienware') ||
+    p.includes('alienware') ||
+    p.includes('alienwarearena.com') ||
+    p.includes('arena reward points') ||
+    /\barp\b/i.test(p) ||
+    /\baw-\d+\b/i.test(p)
+  ) {
+    return 'Alienware Arena';
+  }
+  if (p.includes('lenovo') || p.includes('legion')) return 'Lenovo Legion';
+  if (p.includes('stove') || p.includes('smilegate')) return 'Stove';
+  if (p.includes('steelseries')) return 'SteelSeries';
+  if (p.includes('indiegala') || deal?.url?.toLowerCase().includes('indiegala.com') || deal?.giveawayUrl?.toLowerCase().includes('indiegala.com')) return 'IndieGala';
+  if (/\bitch(?:\.io)?\b/i.test(p) || deal?.url?.toLowerCase().includes('itch.io') || deal?.giveawayUrl?.toLowerCase().includes('itch.io')) return 'itch.io';
+  if (/\b(vr|rift|oculus|meta quest|vive)\b/i.test(deal?.platform || '') || /\b(rift|oculus)\b/i.test(deal?.title || '') || deal?.url?.toLowerCase().includes('oculus.com')) return 'VR';
+  if (p.includes('epic') || isEpicMobileDeal(deal)) return 'Epic Games';
+  if (p.includes('gog')) return 'GOG';
+  if (p.includes('steam')) return 'Steam';
+  if (p.includes('playstation') || p.includes('ps4') || p.includes('ps5')) return 'PlayStation';
+  if (p.includes('xbox')) return 'Xbox';
+  if (p.includes('apple') || p.includes('ios')) return 'App Store';
+  if (p.includes('google play') || p.includes('android')) return 'Google Play';
+  if (typeof dealOrPlatform === 'string') return dealOrPlatform.split('/')[0].trim();
+  return (deal?.platform || deal?.source || 'Game').split('/')[0].trim();
+}
+
 export function isThirdPartyTaskHost(dealOrText: any): boolean {
   if (!dealOrText) return false;
   let text = '';
@@ -361,6 +482,352 @@ export function isThirdPartyTaskHost(dealOrText: any): boolean {
   return externalHosts.some((h) => text.includes(h));
 }
 
+const JUNK_TASK_HOSTS = [
+  'givee.club',
+  'givee',
+  'gleam.io',
+  'gleam',
+  'grabfreegame',
+  'grabfreegames',
+  'giveaway.su',
+  'giveawaysu',
+  'opiumpulses',
+  'gamehag',
+  'simplo.gg',
+  'keylol',
+  'keyhub',
+  'bananatic',
+  'vloot.io',
+];
+
+const JUNK_FLAIR_REGEX = /\b(tasks|task|level 1\+|level 2\+|steam level|social media|vk)\b/i;
+
+const FREE_TO_PLAY_OR_TRIAL_REGEX = /\b(?:free[- ]to[- ]play|free\s*2\s*play|\bf2p\b|always[- ]free|permanently[- ]free|free[- ]weekend|play[- ]for[- ]free|free[- ]play[- ]weekend|play[- ]for[- ]a[- ]limited[- ]time|limited[- ]time[- ]play|free[- ]to[- ]try|free[- ]trial|limited[- ]time[- ]trial|\btrial\b|trial[- ]period|\bdemo\b|standalone[- ]demo|delisted[- ]game|delisted[- ]title|\bdelisted\b|\broblox\b|playtest|playtests|open\s*playtest|closed\s*playtest|tech\s*demo|alpha\s*test|beta\s*test|gamerpower\s+(?:mobile\s+)?(?:app|client|beta))\b/i;
+
+/**
+ * Checks if a deal is permanently free, free with no real discount, a free weekend,
+ * a trial, an unreleased playtest, or a delisted game. Such games must never appear in the feed or trigger notifications.
+ * Only real limited-time giveaways (normally costs money, currently 100% off) are permitted.
+ * If status cannot be determined due to missing data/check failure, returns false (keep rather than hide).
+ */
+export function isFreeToPlayOrTrial(dealOrText: any): boolean {
+  if (!dealOrText) return false;
+
+  let text = '';
+  let flair = '';
+  let originalPriceStr: string | undefined;
+  let worthStr: string | undefined;
+  let isExplicitF2P = false;
+
+  if (typeof dealOrText === 'string') {
+    text = dealOrText.toLowerCase();
+  } else {
+    const title = String(dealOrText.cleanTitle || dealOrText.title || '');
+    const desc = String(dealOrText.description || dealOrText.selftext || dealOrText.aboutGame || '');
+    const inst = String(dealOrText.instructions || '');
+    const url = String(dealOrText.open_giveaway_url || dealOrText.giveawayUrl || dealOrText.url || dealOrText.link || '');
+    flair = String(dealOrText.flair || dealOrText.link_flair_text || '').toLowerCase();
+    originalPriceStr = dealOrText.originalPrice || dealOrText.normalPrice;
+    worthStr = dealOrText.worth;
+    isExplicitF2P = dealOrText.isFreeToPlay === true;
+
+    text = `${title} ${desc} ${inst} ${url}`.toLowerCase();
+  }
+
+  // 1. Explicit flag from Steam/store enricher (ignore legacy false-positive F2P if Admin approved a paid promo)
+  const hasNonZeroOrig = (() => {
+    const raw = String(originalPriceStr || worthStr || '').replace(/[^0-9.]/g, '');
+    const num = parseFloat(raw);
+    return Number.isFinite(num) && num > 0;
+  })();
+  const isAdminApproved = typeof dealOrText === 'object' && dealOrText !== null && Boolean((dealOrText as any).hasAdminOverride);
+  if (isExplicitF2P && !(isAdminApproved && hasNonZeroOrig)) {
+    return true;
+  }
+
+  // 2. Flair checks (FGF / Reddit flairs)
+  if (flair && FREE_TO_PLAY_OR_TRIAL_REGEX.test(flair)) {
+    return true;
+  }
+
+  // 3. Title / text keyword checks (free-to-play, free weekend, trial, delisted, f2p, playtests, etc.)
+  if (FREE_TO_PLAY_OR_TRIAL_REGEX.test(text)) {
+    // Limited key drops from dedicated reward portals (Alienware, Lenovo, Gleam, Keyhub)
+    // with actual keys are allowed as valid key giveaways even if they are for a beta key.
+    const isDedicatedKeyPortal =
+      typeof dealOrText === 'object' &&
+      dealOrText !== null &&
+      (dealOrText.claimMethod === 'keys' || Boolean(dealOrText.entrySiteLabel) || Boolean(dealOrText.isEntryRequired));
+    if (isDedicatedKeyPortal && !text.includes('free-to-play') && !text.includes('f2p') && !text.includes('free weekend')) {
+      return false;
+    }
+    return true;
+  }
+
+  // 4. Zero normal/original price check: If originalPrice or worth is explicitly $0, $0.00, or 0,
+  // it has no real price (permanently free with no discount).
+  // Note: If data is missing/undefined/N/A, keep it rather than hide it.
+  const checkZeroPrice = (val?: string | null): boolean => {
+    if (!val || typeof val !== 'string') return false;
+    const trimmed = val.trim().toLowerCase();
+    if (trimmed === 'free' || trimmed === '$0' || trimmed === '$0.00' || trimmed === '0' || trimmed === '0.00') {
+      return true;
+    }
+    const match = trimmed.match(/^[$€£]?\s*(\d+[.,]?\d*)/);
+    if (match) {
+      const num = parseFloat(match[1].replace(',', '.'));
+      if (num === 0) return true;
+    }
+    return false;
+  };
+
+  if (checkZeroPrice(originalPriceStr)) {
+    return true;
+  }
+  if (checkZeroPrice(worthStr)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Detects spam/task giveaways like Givee, Gleam, GrabFreeGames, GiveawaySu, etc.
+ * which should be purged completely from the app feeds and notifications.
+ */
+export function isJunkOrTaskGiveaway(dealOrText: any): boolean {
+  if (!dealOrText) return false;
+  let text = '';
+  let flair = '';
+  let title = '';
+  if (typeof dealOrText === 'string') {
+    text = dealOrText.toLowerCase();
+    title = text;
+  } else {
+    const plat = String(dealOrText.platform || '').toLowerCase();
+    const plats = Array.isArray(dealOrText.platforms) ? dealOrText.platforms.join(' ').toLowerCase() : '';
+    title = String(dealOrText.cleanTitle || dealOrText.title || '').toLowerCase();
+    const desc = String(dealOrText.description || dealOrText.selftext || '').toLowerCase();
+    const inst = String(dealOrText.instructions || '').toLowerCase();
+    const url = String(dealOrText.open_giveaway_url || dealOrText.giveawayUrl || dealOrText.url || '').toLowerCase();
+    flair = String(dealOrText.flair || dealOrText.link_flair_text || '').toLowerCase();
+    text = `${plat} ${plats} ${title} ${desc} ${inst} ${url}`;
+  }
+
+  // Self-promotional client/app downloads (e.g. GamerPower Mobile App) are not games
+  if (/\bgamerpower\s+(?:mobile\s+)?(?:app|client|beta)\b/i.test(title) || /\bgamerpower\s+mobile\s+app\b/i.test(text)) {
+    return true;
+  }
+
+  if (JUNK_TASK_HOSTS.some((h) => text.includes(h) || flair.includes(h))) {
+    return true;
+  }
+  if (flair && JUNK_FLAIR_REGEX.test(flair)) {
+    return true;
+  }
+  if (/\[tasks\]|\(tasks\)/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a deal originates from itch.io.
+ */
+export function isItchDeal(deal?: any): boolean {
+  if (!deal) return false;
+  const plat = String(deal.platform || '').toLowerCase();
+  if (plat === 'itch.io' || plat === 'itch' || plat.includes('itch.io') || plat.includes('itch')) return true;
+
+  const plats = Array.isArray(deal.platforms) ? deal.platforms.join(' ').toLowerCase() : '';
+  if (plats.includes('itch.io') || plats.includes('itch')) return true;
+
+  const store = String(deal.store || deal.storeLabel || '').toLowerCase();
+  if (store === 'itch' || store === 'itch.io') return true;
+
+  const url = String(deal.url || deal.giveawayUrl || deal.storeUrl || deal.open_giveaway_url || '').toLowerCase();
+  if (url.includes('.itch.io') || url.includes('itch.io/')) return true;
+
+  const entry = String(deal.entrySiteLabel || '').toLowerCase();
+  if (entry === 'itch.io' || entry === 'itch') return true;
+
+  return false;
+}
+
+/**
+ * Parses price string into an estimated USD numeric float.
+ * Handles standard currency symbols ($, €, £, C$, A$, R$, etc.) and code prefixes.
+ * Returns null if price is missing, free, zero, or unparseable.
+ */
+export function parsePriceToNumeric(priceStr?: string | null): number | null {
+  if (!priceStr || typeof priceStr !== 'string') return null;
+  const trimmed = priceStr.trim().toLowerCase();
+  if (
+    !trimmed ||
+    trimmed === 'free' ||
+    trimmed === 'n/a' ||
+    trimmed === 'none' ||
+    trimmed === '0' ||
+    trimmed === '$0' ||
+    trimmed === '0.00'
+  ) {
+    return null;
+  }
+
+  let multiplier = 1.0;
+  if (trimmed.includes('r$') || trimmed.includes('brl')) {
+    multiplier = 0.17; // Brazilian Real to USD
+  } else if (trimmed.includes('¥') || trimmed.includes('jpy')) {
+    multiplier = 0.0067; // Japanese Yen to USD
+  } else if (trimmed.includes('₽') || trimmed.includes('rub')) {
+    multiplier = 0.01; // Russian Ruble to USD
+  } else if (trimmed.includes('₹') || trimmed.includes('inr')) {
+    multiplier = 0.012; // Indian Rupee to USD
+  } else if (trimmed.includes('c$') || trimmed.includes('cad')) {
+    multiplier = 0.72; // CAD to USD
+  } else if (trimmed.includes('a$') || trimmed.includes('aud')) {
+    multiplier = 0.65; // AUD to USD
+  } else if (trimmed.includes('£') || trimmed.includes('gbp')) {
+    multiplier = 1.25; // GBP to USD
+  } else if (trimmed.includes('€') || trimmed.includes('eur')) {
+    multiplier = 1.05; // EUR to USD
+  }
+
+  const match = trimmed.match(/(\d+[.,]?\d*)/);
+  if (!match) return null;
+  const rawNum = parseFloat(match[1].replace(',', '.'));
+  if (isNaN(rawNum) || rawNum <= 0) return null;
+
+  return rawNum * multiplier;
+}
+
+const ITCH_NON_GAME_REGEX = /\b(bundle|collection|packs?|jam|assets?|soundtracks?|ost|audio|music|sprites?|tilesets?|models?|textures?|sample\s*pack|gui\s*pack|ui\s*pack|tools?|engine|template|vst|sfx)\b/i;
+const ITCH_TRIAL_REGEX = /\b(free[- ]to[- ]play|\bf2p\b|trial|demo|playtest|prototype|prologue|teaser)\b/i;
+
+/**
+ * Validates itch.io giveaways against quality requirements:
+ * 1. Must be an itch.io deal (if not itch.io, returns false so other stores are completely untouched).
+ * 2. Original retail price must be known and at least ITCH_CONFIG.MIN_ORIGINAL_PRICE (about $5).
+ * 3. Must be a single game, not a bundle, collection, jam, pack, asset, or soundtrack.
+ * 4. Must not be flagged as free-to-play, trial, demo, or playtest.
+ * Returns true if the itch.io item is low quality / disqualified and should be hidden.
+ */
+export function isLowQualityItchDeal(deal?: any): boolean {
+  if (!deal || !isItchDeal(deal)) {
+    return false; // Leave all other stores' behavior unchanged!
+  }
+
+  // 1. Original price check: Must be known and >= ITCH_CONFIG.MIN_ORIGINAL_PRICE
+  const rawPrice = deal.originalPrice || deal.worth || deal.normalPrice;
+  if (!rawPrice) return true; // Missing price -> hide
+
+  const numericPrice = parsePriceToNumeric(rawPrice);
+  if (numericPrice === null || isNaN(numericPrice) || numericPrice < ITCH_CONFIG.MIN_ORIGINAL_PRICE) {
+    return true; // Missing, undetermined, or below threshold -> hide
+  }
+
+  // 2. Single game check: Hide bundles, collections, packs, jams, assets, soundtracks
+  const type = String(deal.type || '').toLowerCase();
+  if (
+    type === 'bundle' ||
+    type === 'loot' ||
+    type === 'item' ||
+    type === 'other' ||
+    deal.isBundleNotice === true
+  ) {
+    return true;
+  }
+
+  const title = String(deal.title || deal.cleanTitle || '');
+  if (ITCH_NON_GAME_REGEX.test(title)) {
+    return true;
+  }
+
+  const tags = Array.isArray(deal.genres) ? deal.genres.join(' ') : (deal.genres || '');
+  if (ITCH_NON_GAME_REGEX.test(tags)) {
+    return true;
+  }
+
+  // 3. F2P / Trial / Demo / Playtest check
+  if (type === 'beta') {
+    return true;
+  }
+
+  if (isFreeToPlayOrTrial(deal)) {
+    return true;
+  }
+
+  const flair = String(deal.flair || deal.link_flair_text || '');
+  if (ITCH_TRIAL_REGEX.test(title) || ITCH_TRIAL_REGEX.test(flair)) {
+    return true;
+  }
+
+  // 4. Actual game image check: Itch giveaways must have a real game image!
+  const itchImg = deal.resolvedImage || deal.image || deal.bannerImage || deal.coverImage;
+  if (!itchImg || typeof itchImg !== 'string' || !hasActualArtwork(deal)) {
+    return true; // No actual image -> hide
+  }
+
+  // 5. Steam verification check (applied in offline fallback mode; backend /api/feed enforces & allows admin-approved overrides)
+  if (!deal.postKey && (!deal.steamAppId || Number(deal.steamReviewCount || 0) < 20)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a deal has an actual, genuine game image.
+ * Excludes missing images, placeholders, generic reddit banners, and auto-generated text cards (like freetokeep opengraph-image).
+ */
+export function hasActualArtwork(deal?: any): boolean {
+  if (!deal) return false;
+  // If deal is flagged 18+ and gated, it is intentionally rendered with the 18+ age shield
+  if (deal.is18Plus || deal.isNsfw) return true;
+  // Prime Gaming announcements and consolidated bundle notices use dedicated vector brand icons
+  if (deal.isBundleNotice || deal.id === 'prime-gaming-notice' || isPrimeDeal(deal)) return true;
+
+  const img = deal.resolvedImage || deal.image || deal.bannerImage || deal.coverImage;
+  if (img === undefined) return true;
+  if (!img || typeof img !== 'string') return false;
+  const l = img.toLowerCase().trim();
+  if (
+    l === '' ||
+    l === 'null' ||
+    l === 'undefined' ||
+    l === 'placeholder' ||
+    l === 'default' ||
+    !l.startsWith('http') ||
+    l.includes('opengraph-image') ||
+    l.includes('freetokeep.gg') ||
+    l.includes('redditstatic.com') ||
+    l.includes('thumbs.redditmedia.com')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const UNDATED_GP_DLC_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * Hides stale undated GamerPower DLC/Loot/Beta items older than 14 days
+ * while preserving full games and IndieGala giveaways (which often have no end date).
+ */
+export function isStaleUndatedGamerPowerDlcOrLoot(deal?: any): boolean {
+  if (!deal || deal.source !== 'gamerpower') return false;
+  const type = String(deal.type || '').toLowerCase();
+  if (type === 'full_game' || type === 'mobile_game') return false;
+  if (String(deal.platform || '').toLowerCase().includes('indiegala')) return false;
+  const hasRealExpiry = Boolean(deal.expiresAt || (deal.endDate && String(deal.endDate).toUpperCase() !== 'N/A'));
+  if (hasRealExpiry) return false;
+  const pubTime = deal.publishedAt || deal.createdAt;
+  if (typeof pubTime === 'number' && !isNaN(pubTime) && Date.now() - pubTime > UNDATED_GP_DLC_MAX_AGE_MS) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Smartly determines the claim difficulty (one_click vs tasks) of a deal.
  * External task hosts (Alienware Arena, SteelSeries, Gleam, Givee, etc.) require tasks.
@@ -382,25 +849,52 @@ export function determineClaimMethod(
 
   const targetUrl = (url || '').trim();
 
-  // 2. Direct store host (steam, epicgames, gog, itch, playstation, xbox, etc.) -> one_click
+  // 2. Direct store host (steam, epicgames, gog, itch, playstation, xbox, onstove, etc.) -> one_click
   if (targetUrl && isStoreHost(targetUrl)) {
     return "one_click";
   }
 
-  // 3. GamerPower giveaways not on third-party task hosts are one-click
+  // 3. GamerPower, FreeToKeep, and Epic promotions not on third-party task hosts are one-click
   if (
     source === 'gamerpower' ||
-    (id && String(id).startsWith('gp_')) ||
-    (url && url.toLowerCase().includes('gamerpower.com'))
+    source === 'freetokeep' ||
+    source === 'epic_promotions' ||
+    source === 'epic_mobile' ||
+    source === 'epic_mobile_promotions' ||
+    (id && (String(id).startsWith('gp_') || String(id).startsWith('ftk_') || String(id).startsWith('epic_'))) ||
+    (url && (url.toLowerCase().includes('gamerpower.com') || url.toLowerCase().includes('freetokeep.gg') || url.toLowerCase().includes('epicgames.com')))
   ) {
     return "one_click";
   }
 
-  if (!targetUrl) {
+  // 4. Recognized store platforms (Epic Games, Epic Games Mobile, Stove, Steam, GOG, itch.io, PlayStation, Xbox, etc.)
+  const platLower = (platforms || '').toLowerCase();
+  const titleLower = (title || '').toLowerCase();
+  const isDirectStorePlatform =
+    platLower.includes('epic') ||
+    platLower.includes('steam') ||
+    platLower.includes('gog') ||
+    platLower.includes('stove') ||
+    platLower.includes('itch') ||
+    platLower.includes('playstation') ||
+    platLower.includes('xbox') ||
+    platLower.includes('ubisoft') ||
+    platLower.includes('ea') ||
+    titleLower.includes('[epic') ||
+    titleLower.includes('[steam') ||
+    titleLower.includes('[gog') ||
+    titleLower.includes('[stove') ||
+    titleLower.includes('[itch');
+
+  if (isDirectStorePlatform) {
     return "one_click";
   }
 
-  // 4. Non-store external hosts -> tasks required
+  if (!targetUrl || targetUrl.includes('reddit.com')) {
+    return "one_click";
+  }
+
+  // 5. Non-store external hosts -> tasks required
   return "tasks";
 }
 
@@ -413,7 +907,7 @@ export function normalizeTitle(t: string): string {
     .toLowerCase()
     .replace(/\[[^\]]+\]/g, "") // remove brackets e.g. [Epic Games]
     .replace(/\([^)]+\)/g, "")   // remove parentheses e.g. (Game)
-    .replace(/\b(?:giveaways?|giveaway|giveaways|free|loot|pack|drop)\b/gi, "") // strip giveaway buzzwords
+    .replace(/\b(?:giveaways?|giveaway|giveaways|free|loot|pack|drop|discount|discounts|sale|promo|promotion|100%\s*off)\b/gi, "") // strip giveaway buzzwords
     .replace(/[^a-z0-9]/gi, "")  // remove non-alphanumeric
     .trim();
 }
@@ -475,6 +969,104 @@ export function isDealClaimed(deal: Deal, claimedDeals: Array<{ id?: string; tit
   });
 }
 
+export function cleanTitleForDedupe(title: string): string {
+  if (!title) return '';
+  return title
+    .replace(/^\[[^\]]+\]\s*/g, '')          // remove leading [Epic Games], [Steam]
+    .replace(/\([^)]+\)\s*/g, '')            // remove leading (Game), (DLC), (Other)
+    .replace(/\[[^\]]+\]/g, '')              // remove any inline brackets
+    .replace(/\([^)]+\)/g, '')              // remove any inline parens (e.g. (Epic Games), (Mobile))
+    .replace(/[:\-–—].*$/, '')              // remove subtitle after colon/dash
+    .replace(/\b(giveaway|steam key|free key|key|drop|pack|edition|bundle|dlc|discount|discounts|sale|promo|promotion)\b/gi, '')
+    .replace(/[^a-z0-9]/gi, '')             // alphanumeric only
+    .toLowerCase()
+    .trim();
+}
+
+/**
+ * Checks if a deal represents an Epic Games Mobile giveaway.
+ * Strictly distinguishes Epic Games (PC) from Epic Games Mobile.
+ */
+export function isEpicMobileDeal(deal?: any): boolean {
+  if (!deal) return false;
+  const plat = String(deal.platform || '').toLowerCase().trim();
+  const type = String(deal.type || '').toLowerCase().trim();
+
+  // If explicitly classified as PC Epic Games, it is strictly NOT a mobile deal
+  if (plat === 'epic games' || plat === 'epic' || plat === 'epic games store') {
+    return false;
+  }
+
+  // Explicit Epic Games Mobile platform
+  if (plat === 'epic games mobile' || plat.includes('epic games mobile')) {
+    return true;
+  }
+
+  // Mobile game type with epic store / android/ios platforms
+  if (type === 'mobile_game' && (plat.includes('epic') || String(deal.url || '').toLowerCase().includes('epicgames'))) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Robust cross-source vault entry matching logic.
+ * Ensures Epic Mobile deals do NOT match PC deals, and different PC stores do NOT match each other.
+ */
+export function dealsMatchVaultEntry(d: Deal | any, cd: Deal | any): boolean {
+  if (!d || !cd) return false;
+  // 1. Direct ID match
+  if (d.id && cd.id && d.id === cd.id) return true;
+
+  // Mobile vs PC check: Epic Mobile deals must not match PC deals
+  if (isEpicMobileDeal(d) !== isEpicMobileDeal(cd)) return false;
+
+  // PC Store separation check: If both have a known store and they differ, they don't match
+  const dStore = getKnownStore(d);
+  const cdStore = getKnownStore(cd);
+  if (dStore && cdStore && dStore !== cdStore) return false;
+
+  // 2. Steam App ID match
+  const dSteam = (d as any).steamAppId || (d.url ? extractSteamAppId(d.url) : '');
+  const cdSteam = (cd as any).steamAppId || (cd.url ? extractSteamAppId(cd.url) : '');
+  if (dSteam && cdSteam && dSteam === cdSteam) return true;
+
+  // 3. Epic Slug match
+  const getSlug = (u?: string | null) => {
+    if (!u || !u.includes('epicgames.com')) return null;
+    const m = u.match(/(?:p|product|bundles)\/([a-zA-Z0-9_-]+)/i);
+    return m ? m[1].replace(/-[a-z0-9]{6}$/, '').toLowerCase() : null;
+  };
+  const dEpic = getSlug(d.url || d.giveawayUrl || d.storeUrl);
+  const cdEpic = getSlug(cd.url || cd.giveawayUrl || cd.storeUrl);
+  if (dEpic && cdEpic && dEpic === cdEpic) return true;
+
+  // 4. Title normalization matches
+  const dTitle = typeof d.title === 'string' ? d.title : String(d.title || '');
+  const cdTitle = typeof cd.title === 'string' ? cd.title : String(cd.title || '');
+  if (!dTitle || !cdTitle) return false;
+
+  const dClean = cleanDisplayTitle(dTitle).toLowerCase().trim();
+  const cdClean = cleanDisplayTitle(cdTitle).toLowerCase().trim();
+  if (dClean && cdClean && dClean === cdClean) return true;
+
+  const dNorm = normalizeTitle(dTitle);
+  const cdNorm = normalizeTitle(cdTitle);
+  if (dNorm && cdNorm && dNorm === cdNorm && dNorm.length >= 3) return true;
+
+  const dDedupe = cleanTitleForDedupe(dTitle);
+  const cdDedupe = cleanTitleForDedupe(cdTitle);
+  if (dDedupe && cdDedupe && dDedupe === cdDedupe && dDedupe.length >= 4) return true;
+
+  // Canonical key match
+  const dCanon = getCanonicalKey(d.title, d.platform, d.url || d.storeUrl);
+  const cdCanon = getCanonicalKey(cd.title, cd.platform, cd.url || cd.storeUrl);
+  if (dCanon && cdCanon && dCanon === cdCanon && dCanon.length > 3) return true;
+
+  return false;
+}
+
 /**
  * Safely extracts a direct storefront URL from instructions, description, or fallbackUrl
  */
@@ -484,7 +1076,7 @@ export function extractDirectStoreUrl(
   fallbackUrl: string = ""
 ): string {
   const text = `${instructions} ${description}`;
-  
+
   // 1. Epic Instant Checkout (bypasses "Download the Epic Games App" mobile wall)
   const epicCheckoutPattern = /(https?:\/\/store\.epicgames\.com\/purchase\?offers=[^\s)"']*)/i;
   const epicCheckoutMatch = text.match(epicCheckoutPattern);
@@ -494,7 +1086,7 @@ export function extractDirectStoreUrl(
   const epicPattern = /(https?:\/\/(?:www\.)?epicgames\.com\/[^\s)"']*)/i;
   const gogPattern = /(https?:\/\/(?:www\.)?gog\.com\/[^\s)"']*)/i;
   const itchPattern = /(https?:\/\/[^\s()"']+\.itch\.io\/[^\s)"']*)/i;
-  
+
   const otherPattern = /(https?:\/\/[^\s()"']+(?:playstation\.com|xbox\.com|nintendo\.com|microsoft\.com|onstove\.com)[^\s)"']*)/i;
 
   const steamMatch = text.match(steamPattern);
@@ -525,41 +1117,10 @@ export function getCleanPlatform(
   instructions: string = "",
   url: string = ""
 ): string {
-  const text = (instructions + " " + title + " " + url).toLowerCase();
+  const u = (url || "").toLowerCase();
+  const platText = Array.isArray(platforms) ? platforms.join(' ') : (platforms || '');
+  const text = (platText + " " + instructions + " " + title + " " + url).toLowerCase();
 
-  if (text.includes("alienware")) {
-    return "Alienware Arena";
-  }
-  if (text.includes("indiegala")) {
-    return "IndieGala";
-  }
-  if (text.includes("steelseries")) {
-    return "SteelSeries";
-  }
-  if (text.includes("gleam.io") || text.includes("gleam")) {
-    return "Gleam";
-  }
-  if (text.includes("givee.club")) {
-    return "Givee.Club";
-  }
-  if (text.includes("gaming.lenovo.com") || text.includes("lenovo legion")) {
-    return "Lenovo Legion";
-  }
-  if (text.includes("keylol")) {
-    return "Keylol";
-  }
-  if (text.includes("grabfreegame")) {
-    return "GrabFreeGame";
-  }
-  if (text.includes("onstove.com") || text.includes("stove")) {
-    return "Stove";
-  }
-  if (text.includes("itch.io") || text.includes("itchi.io") || text.includes("itch.co")) {
-    return "itch.io";
-  }
-  if (text.includes("steampowered.com") || text.includes("steamcommunity.com") || text.includes("steam")) {
-    return "Steam";
-  }
   const isMobile =
     text.includes("mobile") ||
     text.includes("android") ||
@@ -567,15 +1128,80 @@ export function getCleanPlatform(
     text.includes("google play") ||
     text.includes("app store");
 
+  // 1. Giveaways hosted on external key-drop platforms (user claims on the host) take top priority
+  if (u.includes("alienwarearena.com") || text.includes("alienware") || text.includes("arena reward points") || /\b\d+\s*arp\b/i.test(text)) {
+    return "Alienware Arena";
+  }
+  if (u.includes("gaming.lenovo.com") || text.includes("lenovo legion")) {
+    return "Lenovo Legion";
+  }
+  if (u.includes("onstove.com") || text.includes("stove") || text.includes("smilegate")) {
+    return "Stove";
+  }
+  if (u.includes("indiegala.com") || text.includes("indiegala")) {
+    return "IndieGala";
+  }
+  if (u.includes("steelseries.com") || text.includes("steelseries")) {
+    return "SteelSeries";
+  }
+  if (u.includes("gleam.io") || text.includes("gleam.io")) {
+    return "Gleam";
+  }
+  if (u.includes("givee.club") || text.includes("givee.club")) {
+    return "Givee.Club";
+  }
+  if (u.includes("keylol.com") || text.includes("keylol")) {
+    return "Keylol";
+  }
+  if (u.includes("grabfreegame")) {
+    return "GrabFreeGame";
+  }
+
+  // 2. Prime Gaming and Amazon Prime takes strict priority over any linked redemption store
+  if (
+    platText.toLowerCase().includes("prime") ||
+    text.includes("prime gaming") ||
+    text.includes("amazon prime") ||
+    u.includes("gaming.amazon.com") ||
+    u.includes("primegaming") ||
+    u.includes("luna.amazon.com")
+  ) {
+    return "Prime Gaming";
+  }
+
+  // 3. Direct storefront URLs take second priority
+  if (u.includes("epicgames.com")) {
+    return isMobile ? "Epic Games Mobile" : "Epic Games";
+  }
+  if (u.includes("gog.com")) {
+    return "GOG";
+  }
+  if (u.includes("itch.io") || u.includes("itchi.io") || u.includes("itch.co")) {
+    return "itch.io";
+  }
+  if (u.includes("steampowered.com") || u.includes("steamcommunity.com")) {
+    return "Steam";
+  }
+  if (u.includes("gaming.amazon.com") || u.includes("primegaming")) {
+    return "Prime Gaming";
+  }
+
+  // 3. Specific store references in title / text when URL is generic or non-storefront
+  if (text.includes("gog.com") || text.includes(" gog ")) {
+    return "GOG";
+  }
+  if (text.includes("itch.io") || text.includes("itchi.io") || text.includes("itch.co")) {
+    return "itch.io";
+  }
   if (text.includes("epicgames.com") || text.includes("epic games") || text.includes("epic")) {
     return isMobile ? "Epic Games Mobile" : "Epic Games";
   }
-  if (text.includes("gog.com")) {
-    return "GOG";
+  if (text.includes("steampowered.com") || text.includes("steamcommunity.com") || text.includes("steam")) {
+    return "Steam";
   }
 
   if (!platforms) return "PC";
-  
+
   let rawList: string[] = [];
   if (Array.isArray(platforms)) {
     rawList = platforms;
@@ -587,12 +1213,14 @@ export function getCleanPlatform(
 
   // Define storefront/console mappings
   const platformMappings = [
+    { key: "alienware", label: "Alienware Arena" },
+    { key: "lenovo", label: "Lenovo Legion" },
+    { key: "stove", label: "Stove" },
     { key: "steam", label: "Steam" },
     { key: "epic", label: "Epic Games" },
     { key: "gog", label: "GOG" },
     { key: "itch", label: "itch.io" },
     { key: "itchi", label: "itch.io" },
-    { key: "stove", label: "Stove" },
     { key: "playstation", label: "Playstation" },
     { key: "ps4", label: "Playstation" },
     { key: "ps5", label: "Playstation" },
@@ -739,8 +1367,8 @@ export function isValidArtworkUrl(url?: string | null): boolean {
 }
 
 export function cleanDisplayTitle(rawTitle?: string | null): string {
-  if (!rawTitle) return '';
-  let title = rawTitle;
+  if (rawTitle === null || rawTitle === undefined) return '';
+  let title = typeof rawTitle === 'string' ? rawTitle : String(rawTitle);
   title = title
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
@@ -751,6 +1379,9 @@ export function cleanDisplayTitle(rawTitle?: string | null): string {
   // Remove bracket/parentheses store notes: [Steam], (Steam), [GOG], (GOG), [Epic], (Epic Games), [itch.io], etc.
   title = title.replace(/\s*(\[|\()\s*(Steam|GOG|Epic Games|Epic|itch\.io|itch|PlayStation|PS[45]|Xbox|Ubisoft|Apple|Google Play|Stove|Alienware|Gleam|Givee\.club|Indiegala)\s*(\]|\))/gi, '');
 
+  // Remove bracket/parentheses type notes: (Game), [Game], (DLC), [DLC], (Beta), (Loot), etc.
+  title = title.replace(/\s*(\[|\()\s*(Game|DLC|Beta|Alpha|Loot|Item|Other)\s*(\]|\))/gi, '');
+
   // Remove "on Steam", "on Epic", "on GOG", etc.
   title = title.replace(/\s+(?:on|via)\s+(?:Steam|Epic Games|Epic|GOG|itch\.io|itch|PlayStation|Xbox|Ubisoft|Stove)\b/gi, '');
 
@@ -760,6 +1391,9 @@ export function cleanDisplayTitle(rawTitle?: string | null): string {
   // Remove GamerPower/giveaway buzzwords: "Giveaway", "Giveaways", "Free"
   title = title.replace(/\s+(?:giveaways?|giveaway|giveaways)\b/gi, '');
   title = title.replace(/\s*\(?\s*(?:giveaway|giveaways|free)\s*\)?\s*$/gi, '');
+
+  // Remove promotional suffix words: "Discount", "Discounts", "100% off", "Sale", "Promotion", "Special Promotion", "Free to keep"
+  title = title.replace(/\s*\(?\s*(?:discounts?|100%\s*off|free\s*to\s*keep|special\s+promotion|promotion|sale)\s*\)?\s*$/gi, '');
 
   // Clean trailing dashes, colons, or pipes if left over
   title = title.replace(/\s*[-–—|:]\s*$/, '').trim();
@@ -858,10 +1492,10 @@ export function calculateFreeRightNowValue(
 export function isPostRemovedByModerator(item?: any): boolean {
   if (!item) return true;
   const target = item.data || item;
-  const t = (target.title || target.cleanTitle || '').toLowerCase().trim();
-  const flair = (target.link_flair_text || target.flair || '').toLowerCase().trim();
-  const author = (target.author || '').toLowerCase().trim();
-  const body = (target.selftext || target.description || target.content || target.body || '').toLowerCase().trim();
+  const t = String(target.title || target.cleanTitle || '').toLowerCase().trim();
+  const flair = String(target.link_flair_text || target.flair || '').toLowerCase().trim();
+  const author = String(target.author || '').toLowerCase().trim();
+  const body = String(target.selftext || target.description || target.content || target.body || '').toLowerCase().trim();
 
   // 1. Mod / administrative / megathread posts
   if (
@@ -870,8 +1504,7 @@ export function isPostRemovedByModerator(item?: any): boolean {
     t.includes('megathread') ||
     t.includes('weekly discussion') ||
     t.includes('exiled giveaways') ||
-    t.includes('your furry mother') ||
-    (target.id && String(target.id).includes('1x8hfcw'))
+    t.includes('your furry mother')
   ) {
     return true;
   }
@@ -887,7 +1520,34 @@ export function isPostRemovedByModerator(item?: any): boolean {
     return true;
   }
 
-  // 3. removed_by_category set to anything (moderator, automod_filtered, reddit, deleted, author, etc.)
+  // 3. Check for substantive content and active author before treating snapshot moderation flags as permanent removal
+  const isAuthorDeleted =
+    author === '[deleted]' ||
+    author === 'deleted' ||
+    author === '/u/[deleted]' ||
+    author === 'u/[deleted]';
+  const isBodyDeleted =
+    body === '[removed]' ||
+    body === '[removed by moderator]' ||
+    body === '[deleted]' ||
+    body.startsWith('[removed]') ||
+    body.startsWith('[deleted]');
+  const isTitleDeleted =
+    t === '[removed]' ||
+    t === '[deleted]' ||
+    t.includes('removed by moderator') ||
+    t.includes('[removed by reddit]');
+  const isFlairRemoved =
+    flair === 'removed' ||
+    flair.includes('removed') ||
+    flair.includes('rule violation') ||
+    flair.includes('rule break');
+
+  if (isAuthorDeleted || isTitleDeleted || isBodyDeleted || isFlairRemoved) {
+    return true;
+  }
+
+  // 4. Removed by category (moderator, reddit, deleted, author, automod, etc.)
   if (
     target.removed_by_category !== undefined &&
     target.removed_by_category !== null &&
@@ -897,7 +1557,7 @@ export function isPostRemovedByModerator(item?: any): boolean {
     return true;
   }
 
-  // 4. Removal reason present (removal_reason, mod_note, etc.)
+  // 5. Removal reason present (removal_reason, mod_note, etc.)
   if (
     (target.removal_reason !== undefined && target.removal_reason !== null && target.removal_reason !== '' && target.removal_reason !== false) ||
     (target.mod_note !== undefined && target.mod_note !== null && target.mod_note !== '')
@@ -905,28 +1565,7 @@ export function isPostRemovedByModerator(item?: any): boolean {
     return true;
   }
 
-  // 5. Author is deleted
-  if (
-    author === '[deleted]' ||
-    author === 'deleted' ||
-    author === '/u/[deleted]' ||
-    author === 'u/[deleted]'
-  ) {
-    return true;
-  }
-
-  // 6. Body text of [removed] or [deleted]
-  if (
-    body === '[removed]' ||
-    body === '[removed by moderator]' ||
-    body === '[deleted]' ||
-    body.startsWith('[removed]') ||
-    body.startsWith('[deleted]')
-  ) {
-    return true;
-  }
-
-  // 7. Banned, removed flag, robot indexable false, or Arctic Shift removal meta
+  // 6. Banned, removed flag, robot indexable false, or Arctic Shift removal meta
   if (
     Boolean(target.banned_by) ||
     Boolean(target.banned_at_utc) ||
@@ -1026,6 +1665,7 @@ export function getGiveawayHostName(deal?: Deal | null): { host: string; isTaskH
   if (target.includes('keylol.com') || target.includes('keylol')) return { host: 'Keylol', isTaskHost: true };
   if (target.includes('grabfreegame')) return { host: 'GrabFreeGame', isTaskHost: true };
   if (target.includes('alienwarearena.com') || target.includes('alienware')) return { host: 'Alienware Arena', isTaskHost: true };
+  if (target.includes('indiegala.com') || target.includes('indiegala')) return { host: 'IndieGala', isTaskHost: false };
   if (target.includes('onstove.com') || target.includes('stove')) return { host: 'Stove', isTaskHost: false };
   if (target.includes('primegaming') || target.includes('gaming.amazon') || target.includes('amazon')) return { host: 'Prime Gaming', isTaskHost: false };
 
@@ -1058,12 +1698,15 @@ export function classifyGiveawayHost(giveawayUrl?: string | null): {
     }
   }
 
-  if (hostname.includes('gamerpower.com') || (giveawayUrl && giveawayUrl.includes('gamerpower.com'))) {
+  if (
+    hostname.includes('gamerpower.com') || (giveawayUrl && giveawayUrl.includes('gamerpower.com')) ||
+    hostname.includes('freetokeep.gg') || (giveawayUrl && giveawayUrl.includes('freetokeep.gg'))
+  ) {
     return {
       isDirectClaim: true,
       isEntryRequired: false,
       siteLabel: 'Direct claim',
-      hostDomain: hostname || 'gamerpower.com',
+      hostDomain: hostname || (giveawayUrl?.includes('freetokeep') ? 'freetokeep.gg' : 'gamerpower.com'),
     };
   }
 
@@ -1075,12 +1718,63 @@ export function classifyGiveawayHost(giveawayUrl?: string | null): {
     siteLabel: isStore
       ? 'Direct claim'
       : hostname.includes('gleam')
-      ? 'Gleam'
-      : hostname.includes('givee')
-      ? 'Givee.club'
-      : 'Tasks required',
+        ? 'Gleam'
+        : hostname.includes('givee')
+          ? 'Givee.club'
+          : 'Tasks required',
     hostDomain: hostname,
   };
+}
+
+/**
+ * Synchronously extracts key giveaway metadata (ARP requirement, tier requirement, key quantities)
+ * from deal description, instructions, and titles.
+ */
+export function extractKeyGiveawayMetadata(deal: Partial<Deal>): {
+  requiredArp?: number;
+  requiredTier?: string;
+  remainingKeys?: number;
+} {
+  const text = `${deal.title || ''} ${deal.description || ''} ${deal.instructions || ''} ${deal.selftext || ''}`;
+  if (!text.trim()) return {};
+
+  let requiredArp: number | undefined;
+  let requiredTier: string | undefined;
+  let remainingKeys: number | undefined;
+
+  // 1. ARP Requirement: e.g. "requires 10 ARP", "redeeming 5 ARP", "10 ARP", "50 ARP", "ARP: 25"
+  const arpMatch =
+    text.match(/(?:requires|redeeming|costs?|need|level|\+)?\s*(\d+)\s*ARP/i) ||
+    text.match(/ARP\s*[:=]?\s*(\d+)/i) ||
+    text.match(/\b(\d+)\s*ARP\b/i);
+  if (arpMatch) {
+    const val = parseInt(arpMatch[1], 10);
+    if (!isNaN(val) && val > 0 && val <= 1000) {
+      requiredArp = val;
+    }
+  }
+
+  // 2. Tier / Level Requirement: e.g. "Tier 2+", "Level 5+", "Tier 1", "T2+"
+  const tierMatch =
+    text.match(/(?:Tier|Level)\s*(\d+)\+?/i) ||
+    text.match(/\bT(\d)\+/i);
+  if (tierMatch) {
+    requiredTier = `Tier ${tierMatch[1]}+`;
+  }
+
+  // 3. Keys mentioned in title or text: e.g. "2,500 Steam Keys", "3000x", "5000 keys", "keys: 2500"
+  const keysMatch =
+    text.match(/\b(\d[\d,]*)\s*(?:x\s*)?(?:keys|steam keys|beta keys|cdkeys)\b/i) ||
+    text.match(/(?:keys|remaining)[:=]?\s*(\d[\d,]*)/i);
+  if (keysMatch) {
+    const rawNum = keysMatch[1].replace(/,/g, '');
+    const num = parseInt(rawNum, 10);
+    if (!isNaN(num) && num > 0 && num < 10000000) {
+      remainingKeys = num;
+    }
+  }
+
+  return { requiredArp, requiredTier, remainingKeys };
 }
 
 /**
@@ -1113,10 +1807,10 @@ export function getArtSourceChain(deal?: Deal | null, format: 'portrait' | 'wide
 
   // 0. Epic Games: If deal is on Epic Games, prioritize official Epic artwork
   const isEpic = (deal.platform || '').toLowerCase().includes('epic') ||
-                 (deal.storeUrl || '').includes('epicgames.com') ||
-                 (deal.giveawayUrl || '').includes('epicgames.com') ||
-                 (deal.url || '').includes('epicgames.com') ||
-                 (deal.image || '').includes('epicgames.com');
+    (deal.storeUrl || '').includes('epicgames.com') ||
+    (deal.giveawayUrl || '').includes('epicgames.com') ||
+    (deal.url || '').includes('epicgames.com') ||
+    (deal.image || '').includes('epicgames.com');
 
   if (isEpic) {
     if (format === 'portrait') {
@@ -1134,7 +1828,7 @@ export function getArtSourceChain(deal?: Deal | null, format: 'portrait' | 'wide
   // 1. GamerPower image variants (ONLY for actual GamerPower deals, never for Reddit post IDs)
   const isActualGamerPower = deal.source === 'gamerpower' || (deal.id && deal.id.startsWith('gp_')) || !!(deal as any).gamerPowerId;
   const gpMatch = (deal.image || '').match(/gamerpower\.com\/(?:offers(?:-1|\/1b|\/1)?)\/([a-zA-Z0-9_\-]+)\.jpg/i);
-  
+
   if (isActualGamerPower) {
     const gpKey = gpMatch ? gpMatch[1] : (deal.gamerPowerId || (deal.id && deal.id.startsWith('gp_') ? deal.id.replace('gp_', '') : ''));
     if (gpKey && !gpKey.startsWith('1x') && /^\d+$/.test(gpKey)) {
@@ -1255,10 +1949,12 @@ export function isGameOnlyDeal(deal: Deal): boolean {
 export function isPrimeDeal(deal?: Deal | null): boolean {
   if (!deal) return false;
   if (deal.isBundleNotice) return true;
+  if ((deal as any).isPrime === true) return true;
+  if (deal.id?.startsWith('ftk_prime:') || deal.id?.startsWith('prime:')) return true;
   const plat = (deal.platform || '').toLowerCase();
   const store = ((deal as any).store || '').toLowerCase();
-  const title = (deal.title || '').toLowerCase();
-  const combined = `${plat} ${store} ${title}`;
+  const title = String(deal.title || '').toLowerCase();
+  const combined = `${plat} ${store} ${title} ${deal.id || ''} ${deal.entrySiteLabel || ''} ${deal.description || ''}`;
   const urls = [deal.url, deal.storeUrl, deal.giveawayUrl, deal.steamUrl].map((u) => (u || '').toLowerCase()).join(' ');
   return (
     combined.includes('prime') ||
@@ -1513,5 +2209,27 @@ export function isBogusGiveawayDate(dateStr?: string | null, deal?: Deal | null)
 
   return false;
 }
+
+/**
+ * Sanitizes review score labels so numeric percentages (e.g. "95%" or "No user reviews")
+ * are never printed twice next to `steamRatingPercent` ("95% 95%").
+ */
+export function cleanReviewScoreLabel(
+  reviewScore?: string | null,
+  ratingPercent?: number | null
+): string | undefined {
+  if (!reviewScore) return undefined;
+  let cleaned = String(reviewScore).trim();
+  if (!cleaned) return undefined;
+  if (/^no user reviews$/i.test(cleaned)) return undefined;
+  if (/^\d{1,3}\s*%$/.test(cleaned)) return undefined;
+  if (typeof ratingPercent === 'number' && ratingPercent > 0) {
+    const pctPrefix = new RegExp(`^${ratingPercent}\\s*%\\s*(?:positive\\b)?\\s*[-–·:]?\\s*`, 'i');
+    cleaned = cleaned.replace(pctPrefix, '').trim();
+  }
+  if (!cleaned || /^\d{1,3}\s*%$/.test(cleaned)) return undefined;
+  return cleaned;
+}
+
 
 

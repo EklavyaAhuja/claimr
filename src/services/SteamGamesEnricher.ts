@@ -3,7 +3,7 @@ import { getEpicPromotionsCatalog } from './EpicPromotionsService';
 import { formatDisplayDate } from '../utils/dealUtils';
 import { Deal } from '../models/Deal';
 import { Platform } from 'react-native';
-import { fetchWithProxy } from './redditService';
+import { fetchWithProxy } from './networkProxy';
 import { cleanGameDescription } from '../utils/dealUtils';
 
 export interface SteamEnrichedData {
@@ -25,6 +25,8 @@ export interface SteamEnrichedData {
   originalPrice?: string;
   isExpired?: boolean;
   isFree?: boolean;
+  isFreeToPlay?: boolean;
+  isAdult?: boolean;
   trailerUrl?: string;
   trailerThumbnail?: string;
   metacriticScore?: number;
@@ -44,8 +46,8 @@ export function extractSteamAppId(url: string): string | null {
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-const STEAM_TITLE_CACHE_KEY = 'claimr_steam_title_appids_v2';
-const LEGACY_STEAM_TITLE_CACHE_KEY = 'lootquest_steam_title_appids_v2';
+const STEAM_TITLE_CACHE_KEY = 'claimr_steam_title_appids_v3';
+const LEGACY_STEAM_TITLE_CACHE_KEY = 'claimr_steam_title_appids_v2';
 const FOUND_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
 const NOT_FOUND_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -57,6 +59,7 @@ interface TitleCacheEntry {
 
 let inMemoryTitleMap: Record<string, TitleCacheEntry> | null = null;
 let isMapLoaded = false;
+let saveTitleCacheTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function loadTitleCacheMap(): Promise<Record<string, TitleCacheEntry>> {
   if (isMapLoaded && inMemoryTitleMap) return inMemoryTitleMap;
@@ -75,9 +78,13 @@ async function loadTitleCacheMap(): Promise<Record<string, TitleCacheEntry>> {
 }
 
 function saveTitleCacheMap() {
-  if (inMemoryTitleMap) {
-    AsyncStorage.setItem(STEAM_TITLE_CACHE_KEY, JSON.stringify(inMemoryTitleMap)).catch(() => {});
-  }
+  if (!inMemoryTitleMap || saveTitleCacheTimer) return;
+  saveTitleCacheTimer = setTimeout(() => {
+    saveTitleCacheTimer = null;
+    if (inMemoryTitleMap) {
+      AsyncStorage.setItem(STEAM_TITLE_CACHE_KEY, JSON.stringify(inMemoryTitleMap)).catch(() => {});
+    }
+  }, 1500);
 }
 
 // ─── SteamSpy Playtime Queue (One request at a time, min 1100ms between calls) ───
@@ -363,7 +370,11 @@ export async function searchSteamAppId(title: string): Promise<string | null> {
     let data: any = null;
 
     if (response.ok) {
-      data = await response.json();
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
     }
 
     // Fallback: If 0 items and cleanTitle contains an apostrophe, try searching without apostrophes (e.g. "We're" -> "Were")
@@ -372,7 +383,11 @@ export async function searchSteamAppId(title: string): Promise<string | null> {
       const fallbackUrl = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(fallbackTerm)}&l=english&cc=US`;
       const fallbackRes = await fetchSteamEndpoint(fallbackUrl);
       if (fallbackRes.ok) {
-        data = await fallbackRes.json();
+        try {
+          data = await fallbackRes.json();
+        } catch {
+          data = null;
+        }
       }
     }
 
@@ -422,6 +437,49 @@ export async function searchSteamAppId(title: string): Promise<string | null> {
           return id;
         }
       }
+
+      // 4. Prefix / Edition match (e.g. Steam renamed the base game with an edition/bundle suffix,
+      // such as "Mail Mole + 'Xpress Deliveries" matching "Mail Mole", "Metro 2033 Redux" matching "Metro 2033")
+      const prefixCandidates: Array<{ item: any; score: number }> = [];
+      for (let idx = 0; idx < nonDemoItems.length; idx++) {
+        const item = nonDemoItems[idx];
+        const itemName = (item.name || '').trim();
+
+        // Check separator prefix: +, :, -, –, —, (
+        const prefixMatch = itemName.match(/^(.+?)\s*(?:[\+:\-–—]|\()\s*(.+)$/);
+        let matchedPrefix = false;
+        if (prefixMatch) {
+          const pNorm = normalize(prefixMatch[1]);
+          if (pNorm === normTarget || pNorm === normOriginal) {
+            matchedPrefix = true;
+          }
+        }
+
+        // Check standard edition/remaster keywords stripped
+        const strippedNorm = normalize(
+          itemName.replace(/\b(redux|remastered|remaster|definitive|ultimate|complete|deluxe|enhanced|special\s+edition|anniversary|goty|game\s+of\s+the\s+year)\b/gi, ' ')
+        );
+        if (strippedNorm === normTarget || strippedNorm === normOriginal) {
+          matchedPrefix = true;
+        }
+
+        if (matchedPrefix) {
+          // Priority score: has price (50 pts, base games have price), has '+' bundle sign (30 pts), search rank position
+          let score = 100 - idx;
+          if (item.price) score += 50;
+          if (itemName.includes('+')) score += 30;
+          prefixCandidates.push({ item, score });
+        }
+      }
+
+      if (prefixCandidates.length > 0) {
+        prefixCandidates.sort((a, b) => b.score - a.score);
+        const best = prefixCandidates[0].item;
+        const id = String(best.id);
+        cacheMap[normKey] = { appId: id, timestamp: now };
+        saveTitleCacheMap();
+        return id;
+      }
     }
 
     // ─── PASS 2: Subtitle Fallback (e.g. "Home" from "Home - A Unique Horror Adventure") ──
@@ -436,7 +494,12 @@ export async function searchSteamAppId(title: string): Promise<string | null> {
       const resResults = await fetchSteamEndpoint(resultsUrl);
 
       if (resResults.ok) {
-        const resData = await resResults.json();
+        let resData: any = null;
+        try {
+          resData = await resResults.json();
+        } catch {
+          resData = null;
+        }
         if (resData && typeof resData.results_html === 'string') {
           const regex = /<a href="https:\/\/store\.steampowered\.com\/app\/(\d+)\/[^"]*"([\s\S]*?)<\/a>/g;
           let match;
@@ -559,29 +622,62 @@ export async function enrichSteamDeal(url: string, title?: string, isFullGame = 
     const r = await fetch(targetUrl, {
       signal: c.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Cookie': 'birthtime=283993201; mature_content=1; wants_mature_content=1',
       }
     });
     clearTimeout(t);
     return r;
   };
 
+  // Fetch API endpoints first; only scrape heavy HTML store page when Web API returned 0 reviews
   const [detailsResult, reviewsResult] = await Promise.allSettled([
     fetchResource(detailsUrl, 3500).then(r => r.ok ? r.json() : null),
-    fetchResource(reviewsUrl, 3000).then(r => r.ok ? r.json() : null),
+    fetchResource(reviewsUrl, 2500).then(r => r.ok ? r.json() : null),
   ]);
 
   if (reviewsResult.status === 'fulfilled' && reviewsResult.value) {
     const summary = reviewsResult.value.response?.query_summary || reviewsResult.value.query_summary;
     if (summary) {
-      reviewScore = summary.review_score_desc || undefined;
       const totalReviews = summary.total_reviews || 0;
       const totalPositive = summary.total_positive || 0;
-      steamReviewCount = totalReviews;
       if (totalReviews > 0) {
+        steamReviewCount = totalReviews;
         const pct = Math.round((totalPositive / totalReviews) * 100);
         steamRatingPercent = pct;
+        reviewScore = summary.review_score_desc || undefined;
         steamDbRating = `${pct}% (${totalReviews.toLocaleString()} reviews)`;
+      }
+    }
+  }
+
+  // Only fetch & parse live Steam store page HTML if Web API returned 0 reviews
+  if (!steamReviewCount || steamReviewCount === 0 || !steamRatingPercent) {
+    const pageUrl = `https://store.steampowered.com/app/${appId}/`;
+    let pageHtml: string | null = null;
+    try {
+      const r = await fetchResource(pageUrl, 3000);
+      if (r.ok) pageHtml = await r.text();
+    } catch {}
+    if (pageHtml) {
+      const html = pageHtml;
+    const tooltipMatch = html.match(/data-tooltip-html="(\d+)%\s+of\s+the\s+([\d,]+)\s+user\s+reviews/i);
+    const descMatch = html.match(/class="game_review_summary[^>]*itemprop="description">([^<]+)<\/span>/i);
+    const countMatch = html.match(/<span class="responsive_hidden">\s*\(([\d,]+)\)\s*<\/span>/i);
+
+    if (tooltipMatch) {
+      steamRatingPercent = parseInt(tooltipMatch[1], 10);
+      steamReviewCount = parseInt(tooltipMatch[2].replace(/,/g, ''), 10);
+    } else if (countMatch) {
+      steamReviewCount = parseInt(countMatch[1].replace(/,/g, ''), 10);
+    }
+
+    if (descMatch && descMatch[1]) {
+      reviewScore = descMatch[1].trim();
+    }
+
+      if (steamRatingPercent && steamReviewCount) {
+        steamDbRating = `${steamRatingPercent}% (${steamReviewCount.toLocaleString()} reviews)`;
       } else if (reviewScore) {
         steamDbRating = reviewScore;
       }
@@ -600,6 +696,8 @@ export async function enrichSteamDeal(url: string, title?: string, isFullGame = 
   let originalPrice: string | undefined;
   let isExpired: boolean | undefined;
   let isFree: boolean | undefined;
+  let isFreeToPlay: boolean | undefined;
+  let isAdult: boolean | undefined;
   let trailerUrl: string | undefined;
   let trailerThumbnail: string | undefined;
   let metacriticScore: number | undefined;
@@ -615,10 +713,40 @@ export async function enrichSteamDeal(url: string, title?: string, isFullGame = 
       }
       isFree = data.is_free === true;
 
+      // 18+ / Adult content — Steam sets required_age to 18 for Mature/Adults-Only titles
+      const requiredAge = parseInt(String(data.required_age || '0'), 10);
+      const hasAdultDescriptors = Array.isArray(data.content_descriptors?.ids) &&
+        data.content_descriptors.ids.some((id: number) => id === 4); // 4 = Adult Only Sexual Content
+      if (requiredAge >= 18 || hasAdultDescriptors) {
+        isAdult = true;
+      }
+
       // Price and Expiry Validation
       const isDirectSteam = (url || '').toLowerCase().includes('steampowered.com');
+
+      // Unreleased game (coming_soon) or playtest request page: never an active giveaway!
+      if (data.release_date?.coming_soon === true) {
+        if (isDirectSteam) {
+          isExpired = true;
+          currentPrice = 'Coming Soon';
+          originalPrice = 'Unreleased';
+        }
+      }
+
+      // Demo or secondary app type: never a standalone game giveaway
+      if (data.type === 'demo' || data.type === 'beta' || data.type === 'playtest') {
+        isExpired = true;
+        isFreeToPlay = true;
+        currentPrice = (data.type || '').toUpperCase();
+        originalPrice = '$0.00';
+      }
+
       if (data.is_free !== undefined) {
-        if (data.is_free === false && data.price_overview) {
+        const hasPaidPromoDiscount = Boolean(
+          data.price_overview &&
+          (Number(data.price_overview.initial) > 0 || Number(data.price_overview.discount_percent) === 100)
+        );
+        if ((data.is_free === false || hasPaidPromoDiscount) && data.price_overview) {
           const finalCents = data.price_overview.final;
           const discountPct = data.price_overview.discount_percent;
           if (finalCents > 0 && discountPct < 100) {
@@ -633,11 +761,22 @@ export async function enrichSteamDeal(url: string, title?: string, isFullGame = 
             }
             originalPrice = data.price_overview.initial_formatted || data.price_overview.final_formatted || `$${(finalCents / 100).toFixed(2)}`;
           } else if (finalCents === 0 || discountPct === 100) {
+            isFreeToPlay = false;
+            isExpired = false;
             currentPrice = 'Free';
             originalPrice = data.price_overview.initial_formatted || '$0.00';
           }
-        } else if (data.is_free === true) {
-          currentPrice = 'Free';
+        } else if (isDirectSteam && data.is_free === false && !data.price_overview) {
+          // Direct Steam link with no price overview (unpriced test app or hardware-locked)
+          isExpired = true;
+          currentPrice = 'Unavailable';
+          originalPrice = '$0.00';
+        } else if (data.is_free === true && !hasPaidPromoDiscount) {
+          // Permanently free-to-play with no discount (normally costs $0)
+          isFreeToPlay = true;
+          isExpired = true; // Never appear in the feed
+          currentPrice = 'Free to Play';
+          originalPrice = '$0.00';
         }
       }
 
@@ -725,6 +864,8 @@ export async function enrichSteamDeal(url: string, title?: string, isFullGame = 
     originalPrice,
     isExpired,
     isFree,
+    isFreeToPlay,
+    isAdult,
     trailerUrl,
     metacriticScore,
     playtimeHours,

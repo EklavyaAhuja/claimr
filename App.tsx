@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { StyleSheet, Text, View, SafeAreaView, Platform, Modal, Pressable, Linking, Animated, Easing, FlatList, BackHandler, useWindowDimensions, AccessibilityInfo, PanResponder, StatusBar as RNStatusBar } from 'react-native';
-import Svg, { Defs, LinearGradient as SvgLinearGradient, Stop, Rect } from 'react-native-svg';
+import { StyleSheet, Text, View, SafeAreaView, Platform, Modal, Pressable, Linking, Animated, Easing, FlatList, BackHandler, useWindowDimensions, PanResponder, StatusBar as RNStatusBar, AppState } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
@@ -9,13 +8,13 @@ import { NavigationBar } from 'expo-navigation-bar';
 import { Notifications, analytics } from './src/utils/expoGoCompat';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { COLORS, FONTS, RADIUS, SHADOWS } from './src/theme/theme';
-import HomeScreen, { setDetailScreenActive } from './src/screens/HomeScreen';
-import FeedScreen from './src/screens/FeedScreen';
-import VaultScreen from './src/screens/VaultScreen';
-import AlertsScreen from './src/screens/AlertsScreen';
-import SettingsScreen from './src/screens/SettingsScreen';
-import DetailScreen from './src/screens/DetailScreen';
-import OnboardingScreen, { getSavedName } from './src/screens/OnboardingScreen';
+const HomeScreen = React.lazy(() => import('./src/screens/HomeScreen'));
+const FeedScreen = React.lazy(() => import('./src/screens/FeedScreen'));
+const VaultScreen = React.lazy(() => import('./src/screens/VaultScreen'));
+const AlertsScreen = React.lazy(() => import('./src/screens/AlertsScreen'));
+const SettingsScreen = React.lazy(() => import('./src/screens/SettingsScreen'));
+const DetailScreen = React.lazy(() => import('./src/screens/DetailScreen'));
+const OnboardingScreen = React.lazy(() => import('./src/screens/OnboardingScreen'));
 import { dealsStore } from './src/services/dealsStore';
 import { Deal } from './src/models/Deal';
 import Reanimated, { SlideInRight, SlideOutRight, Easing as ReanimatedEasing } from 'react-native-reanimated';
@@ -34,21 +33,31 @@ import {
 } from './src/services/notificationService';
 import { expiredFeedService } from './src/services/ExpiredFeedService';
 import { sendDailyPing } from './src/services/usageAnalytics';
+import { initHapticsFromStorage } from './src/utils/haptics';
 import { Ionicons } from '@expo/vector-icons';
-import { WifiOff } from 'lucide-react-native';
 import { HomeSkeleton } from './src/components/LootSkeleton';
 import WebLandingWrapper from './src/components/WebLandingWrapper';
-import DesktopWebApp from './src/components/DesktopWebApp';
-import ClaimrLandingPage from './src/components/ClaimrLandingPage';
+const DesktopWebApp = React.lazy(() => import('./src/components/DesktopWebApp'));
+const ClaimrLandingPage = React.lazy(() => import('./src/components/ClaimrLandingPage'));
 import { useSafeAreaInsets } from './src/utils/useSafeAreaInsets';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import PendingClaimFloatingToast from './src/components/PendingClaimFloatingToast';
-import OpeningAnimation from './src/components/OpeningAnimation';
+const OpeningAnimation = React.lazy(() => import('./src/components/OpeningAnimation'));
 import ErrorBoundary from './src/components/ErrorBoundary';
 import * as Updates from 'expo-updates';
 import appJson from './app.json';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from './src/utils/motion';
+import { useReduceMotion } from './src/utils/motion';
 import { hapticFeedback } from './src/utils/haptics';
+
+async function getSavedNameFast(): Promise<string | null> {
+  try {
+    const val = await AsyncStorage.getItem('claimr_user_name');
+    if (val) return val;
+    return await AsyncStorage.getItem('lootquest_user_name');
+  } catch {
+    return null;
+  }
+}
 
 const checkForUpdatesSilently = async () => {
   if (__DEV__ || Platform.OS === 'web') return;
@@ -126,32 +135,24 @@ const TabBarItem = React.memo(function TabBarItem({
 
 export function MainApp() {
   const [fontsLoaded] = useFonts({
-    Inter_400Regular: require('@expo-google-fonts/inter/400Regular/Inter_400Regular.ttf'),
-    Inter_500Medium: require('@expo-google-fonts/inter/500Medium/Inter_500Medium.ttf'),
-    Inter_700Bold: require('@expo-google-fonts/inter/700Bold/Inter_700Bold.ttf'),
-    Inter_800ExtraBold: require('@expo-google-fonts/inter/800ExtraBold/Inter_800ExtraBold.ttf'),
     JetBrainsMono_400Regular: require('@expo-google-fonts/jetbrains-mono/400Regular/JetBrainsMono_400Regular.ttf'),
     JetBrainsMono_700Bold: require('@expo-google-fonts/jetbrains-mono/700Bold/JetBrainsMono_700Bold.ttf'),
-    InstrumentSerif_400Regular: require('@expo-google-fonts/instrument-serif/400Regular/InstrumentSerif_400Regular.ttf'),
     'Unbounded-Bold': require('./assets/fonts/Unbounded-Bold.ttf'),
     PlusJakartaSans_500Medium: require('@expo-google-fonts/plus-jakarta-sans/500Medium/PlusJakartaSans_500Medium.ttf'),
     PlusJakartaSans_600SemiBold: require('@expo-google-fonts/plus-jakarta-sans/600SemiBold/PlusJakartaSans_600SemiBold.ttf'),
     PlusJakartaSans_700Bold: require('@expo-google-fonts/plus-jakarta-sans/700Bold/PlusJakartaSans_700Bold.ttf'),
-    PlusJakartaSans_800ExtraBold: require('@expo-google-fonts/plus-jakarta-sans/800ExtraBold/PlusJakartaSans_800ExtraBold.ttf'),
   });
 
   const getInitialTab = (): 'home' | 'feed' | 'vault' | 'alerts' | 'settings' => {
+    // In PWA and regular browser, always open on 'home' (never restore last closed screen)
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('claimr_active_tab');
+      } catch {}
       const hash = window.location.hash.replace('#', '').toLowerCase();
       if (['home', 'feed', 'vault', 'alerts', 'settings'].includes(hash)) {
         return hash as any;
       }
-      try {
-        const saved = localStorage.getItem('claimr_active_tab');
-        if (saved && ['home', 'feed', 'vault', 'alerts', 'settings'].includes(saved)) {
-          return saved as any;
-        }
-      } catch {}
     }
     return 'home';
   };
@@ -168,13 +169,7 @@ export function MainApp() {
     };
   });
 
-  // Pre-warm remaining tabs in background after initial render so switching is 100% instant
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setVisitedTabs({ home: true, feed: true, vault: true, alerts: true, settings: true });
-    }, 250);
-    return () => clearTimeout(timer);
-  }, []);
+
   const [claimedDeals, setClaimedDeals] = useState<Deal[]>([]);
   const [unreadAlertsCount, setUnreadAlertsCount] = useState<number>(0);
   const [isOffline, setIsOffline] = useState<boolean>(false);
@@ -270,25 +265,13 @@ export function MainApp() {
       });
   }, []);
 
-  // Request notification permissions immediately on app launch (PWA & Android)
+  // Request notification permissions immediately on app launch (Android native only - Web requires user gesture)
   useEffect(() => {
+    if (Platform.OS === 'web') return;
     let isMounted = true;
     async function promptNotificationsEarly() {
-      // Unconditionally sync native device FCM token with backend immediately on launch
-      if (Platform.OS !== 'web') {
-        registerFCMToken().catch(() => {});
-      }
-
       try {
-        const granted = await requestNotificationPermissions();
-        if (!isMounted) return;
-        if (granted) {
-          if (Platform.OS === 'web') {
-            registerWebPushSubscription().catch(() => {});
-          } else {
-            registerFCMToken().catch(() => {});
-          }
-        }
+        await requestNotificationPermissions();
       } catch (err) {
         console.warn('[App] Early notification prompt error:', err);
       }
@@ -326,18 +309,12 @@ export function MainApp() {
 
   // 180ms tab switching cross-fade (Part 2 Item 5)
   const tabFadeAnim = useRef(new Animated.Value(1)).current;
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const reduceMotion = useReduceMotion();
 
   // Native stack navigation state
   const [activeDetailDeal, setActiveDetailDeal] = useState<Deal | null>(null);
 
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setReduceMotion);
-    return subscribeToReduceMotion(setReduceMotion);
-  }, []);
-
   const handleOpenDeal = useCallback((deal: Deal) => {
-    setDetailScreenActive(true);
     setActiveDetailDeal(deal);
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       const targetHash = `#game/${deal.id}`;
@@ -348,7 +325,6 @@ export function MainApp() {
   }, []);
 
   const handleCloseDeal = useCallback(() => {
-    setDetailScreenActive(false);
     setActiveDetailDeal(null);
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       if (window.location.hash.startsWith('#game/')) {
@@ -364,17 +340,26 @@ export function MainApp() {
       if (mounted) setOnboardingReady(true);
     }, 600);
 
-    getSavedName()
-      .then((name) => {
-        if (mounted && name) {
+    (async () => {
+      try {
+        const name = await getSavedNameFast();
+        if (!mounted) return;
+        if (name) {
           setUserName(name);
+          setShowOnboarding(false);
+        } else {
+          // If no name has been saved yet, prompt user with onboarding (unless previously completed/skipped)
+          const completed = await AsyncStorage.getItem('claimr_onboarding_completed');
+          if (mounted && !completed) {
+            setShowOnboarding(true);
+          }
         }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (mounted) setOnboardingReady(true);
+      } catch {}
+      if (mounted) {
+        setOnboardingReady(true);
         clearTimeout(safety);
-      });
+      }
+    })();
 
     return () => {
       mounted = false;
@@ -382,9 +367,14 @@ export function MainApp() {
     };
   }, []);
 
-  const handleOnboardingComplete = (name: string) => {
-    setUserName(name || 'Hunter');
+  const handleOnboardingComplete = async (name: string) => {
+    const finalName = name?.trim() || 'Hunter';
+    setUserName(finalName);
     setShowOnboarding(false);
+    try {
+      await AsyncStorage.setItem('claimr_onboarding_completed', 'true');
+    } catch {}
+    sendDailyPing(true);
   };
 
   const checkConnection = async () => {
@@ -413,13 +403,50 @@ export function MainApp() {
   };
 
   useEffect(() => {
+    const syncClaimedState = () => {
+      const next = dealsStore.getVaultItems('All');
+      setClaimedDeals((prev) => {
+        if (prev.length === next.length && prev.every((d, i) => d.id === next[i].id)) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
     dealsStore.init().then(() => {
-      setClaimedDeals(dealsStore.getVaultItems('All'));
+      syncClaimedState();
+      // Sync feed respecting recent caches so repeat loads don't burst upstream proxies
+      dealsStore.sync(false).catch((err) => {
+        console.log('[App] Startup sync notice:', err);
+      });
     });
-    const unsub = dealsStore.subscribe(() => {
-      setClaimedDeals(dealsStore.getVaultItems('All'));
-    });
+    const unsub = dealsStore.subscribe(syncClaimedState);
     return () => unsub();
+  }, []);
+
+  // Whenever the app is resumed from background or tab regains focus, sync only if cooldown elapsed
+  useEffect(() => {
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        dealsStore.sync(false).catch(() => {});
+      }
+    });
+
+    let visCleanup: (() => void) | null = null;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const handleVis = () => {
+        if (document.visibilityState === 'visible') {
+          dealsStore.sync(false).catch(() => {});
+        }
+      };
+      window.addEventListener('visibilitychange', handleVis);
+      visCleanup = () => window.removeEventListener('visibilitychange', handleVis);
+    }
+
+    return () => {
+      appStateSub.remove();
+      if (visCleanup) visCleanup();
+    };
   }, []);
 
   // Initialize App Configuration (Permissions, Background Task)
@@ -435,6 +462,9 @@ export function MainApp() {
         sendDailyPing();
       }
 
+      // Initialize haptics preference from persistent storage immediately
+      initHapticsFromStorage().catch(() => {});
+
       // Firebase Analytics: disable collection once per launch (guarded if missing)
       try {
         analytics().setAnalyticsCollectionEnabled?.(false);
@@ -448,16 +478,19 @@ export function MainApp() {
         }),
       ]);
 
+      let granted = false;
       if (Platform.OS !== 'web') {
-        registerFCMToken().catch(() => {});
+        granted = await requestNotificationPermissions();
+      } else if (typeof window !== 'undefined' && 'Notification' in window) {
+        granted = Notification.permission === 'granted';
       }
-
-      const granted = await requestNotificationPermissions();
       if (granted) {
         console.log('Notifications permissions granted.');
-        await seedInitialSeenPosts();
-        await registerBackgroundFetch();
-        await registerFCMToken();
+        Promise.allSettled([seedInitialSeenPosts(), registerBackgroundFetch()]).catch(() => {});
+      }
+
+      if (Platform.OS !== 'web') {
+        registerFCMToken().catch(() => {});
       }
 
       if (Platform.OS === 'web') {
@@ -527,10 +560,15 @@ export function MainApp() {
           dealTitle = body || title || 'New Free Game!';
         }
         
-        // 1. Check if dealsStore already has the full deal with rich metadata
-        const existing = dealsStore.getDealById(String(data.postId));
+        // 1. Check if dealsStore already has the full deal with rich metadata (ID, then URL/title fallback)
+        const targetDealId = String(data.postId || data.dealId || '');
+        const existing =
+          dealsStore.getDealById(targetDealId) ||
+          dealsStore.findDealByTitleOrUrl(dealTitle, (data.url as string) || undefined);
         if (existing) {
           handleOpenDeal(existing);
+          // Always trigger a background sync so coming out of the deal shows the updated feed!
+          dealsStore.sync(true).catch(() => {});
           return;
         }
 
@@ -550,6 +588,7 @@ export function MainApp() {
         }
 
         // 3. Fallback: construct minimal deal from notification and trigger immediate sync
+        const parsedPubMs = data.publishedAt ? Number(data.publishedAt) : 0;
         const notificationDeal: Deal = {
           id: String(data.postId || data.dealId),
           title: dealTitle,
@@ -559,6 +598,11 @@ export function MainApp() {
           url: (data.url as string) || 'https://store.steampowered.com',
           giveawayUrl: (data.url as string) || undefined,
           author: 'Freebie Radar',
+          publishedAt: Number.isFinite(parsedPubMs) && parsedPubMs > 0 ? parsedPubMs : Date.now(),
+          createdAt: Number.isFinite(parsedPubMs) && parsedPubMs > 0 ? parsedPubMs : Date.now(),
+          expiresAt: (data.expiresAt as string) || undefined,
+          worth: (data.originalPrice as string) || undefined,
+          originalPrice: (data.originalPrice as string) || undefined,
           image: data.image || undefined,
           resolvedImage: data.image || undefined,
           resolvedPoster: data.image || undefined,
@@ -571,7 +615,9 @@ export function MainApp() {
 
         // Trigger on-demand sync so full metadata enriches dynamically
         dealsStore.sync(true).then(() => {
-          const enriched = dealsStore.getDealById(String(data.postId || data.dealId));
+          const enriched =
+            dealsStore.getDealById(String(data.postId || data.dealId)) ||
+            dealsStore.findDealByTitleOrUrl(dealTitle, (data.url as string) || undefined);
           if (enriched) {
             handleOpenDeal(enriched);
           }
@@ -660,7 +706,9 @@ export function MainApp() {
             body: titleParam,
           });
 
-          const cached = dealsStore.getDealById(urlDealId);
+          const cached =
+            dealsStore.getDealById(urlDealId) ||
+            dealsStore.findDealByTitleOrUrl(titleParam, dealUrlParam);
           if (cached) {
             handleOpenDeal(cached);
           } else {
@@ -673,6 +721,8 @@ export function MainApp() {
               url: dealUrlParam || 'https://store.steampowered.com',
               giveawayUrl: dealUrlParam || undefined,
               author: 'Freebie Radar',
+              publishedAt: Date.now(),
+              createdAt: Date.now(),
               image: imageParam,
               resolvedImage: imageParam,
               resolvedPoster: imageParam,
@@ -680,14 +730,17 @@ export function MainApp() {
             };
             handleOpenDeal(fallbackDeal);
             dealsStore.upsertDeal(fallbackDeal);
-
-            dealsStore.sync(false).then(() => {
-              const foundDeal = dealsStore.getDealById(urlDealId);
-              if (foundDeal) {
-                handleOpenDeal(foundDeal);
-              }
-            });
           }
+
+          // Always trigger an immediate full sync on notification deep link so exiting the post reveals the fresh feed!
+          dealsStore.sync(true).then(() => {
+            const foundDeal =
+              dealsStore.getDealById(urlDealId) ||
+              dealsStore.findDealByTitleOrUrl(titleParam, dealUrlParam);
+            if (foundDeal) {
+              handleOpenDeal(foundDeal);
+            }
+          }).catch(() => {});
         }
 
         const rawHash = window.location.hash.replace('#', '');
@@ -744,7 +797,6 @@ export function MainApp() {
 
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       try {
-        localStorage.setItem('claimr_active_tab', tab);
         if (window.location.hash.replace('#', '').toLowerCase() !== tab) {
           window.history.replaceState(window.history.state, '', `#${tab}`);
         }
@@ -771,7 +823,6 @@ export function MainApp() {
   useEffect(() => {
     const onHardwareBack = () => {
       if (activeDetailDeal) {
-        setDetailScreenActive(false);
         setActiveDetailDeal(null);
         return true;
       }
@@ -785,7 +836,6 @@ export function MainApp() {
 
     const onPopState = (event: PopStateEvent) => {
       if (activeDetailDeal) {
-        setDetailScreenActive(false);
         setActiveDetailDeal(null);
         return;
       }
@@ -807,19 +857,16 @@ export function MainApp() {
         const dealId = rawHash.slice(5);
         const cached = dealsStore.getDealById(dealId);
         if (cached) {
-          setDetailScreenActive(true);
           setActiveDetailDeal(cached);
         } else {
           dealsStore.sync(false).then(() => {
             const found = dealsStore.getDealById(dealId);
             if (found) {
-              setDetailScreenActive(true);
               setActiveDetailDeal(found);
             }
           });
         }
       } else if (rawHash.startsWith('prime')) {
-        setDetailScreenActive(true);
         setActiveDetailDeal(dealsStore.getPrimeNoticeDeal());
       }
     };
@@ -848,37 +895,46 @@ export function MainApp() {
     (window.matchMedia && window.matchMedia('(pointer: coarse)').matches && width < 900) ||
     /Android|iPhone|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
   );
-  const isDesktop = Platform.OS === 'web' && width >= 900 && !isTouchPhone && !preferMobileView && !isPWAStandalone;
+  const isDesktop = Platform.OS === 'web' && width >= 900 && !isTouchPhone && !preferMobileView;
 
   if (isDesktop) {
-    return <DesktopWebApp onSwitchToMobile={() => setPreferMobileView(true)} />;
+    return (
+      <React.Suspense fallback={<View style={{ flex: 1, backgroundColor: '#000000' }} />}>
+        <DesktopWebApp onSwitchToMobile={() => setPreferMobileView(true)} />
+      </React.Suspense>
+    );
   }
 
   // Mobile Web Browser (not standalone PWA): Show landing page first with "Launch App" button
   if (Platform.OS === 'web' && !isPWAStandalone && showMobileLanding) {
     const activeDeals = dealsStore.getActiveDeals();
-    const totalSavings = activeDeals.reduce((sum, d) => sum + (d.originalPrice || 0), 0);
+    const totalSavings = activeDeals.reduce((sum, d) => {
+      const priceNum = typeof d.originalPrice === 'number' ? d.originalPrice : (parseFloat(String(d.originalPrice || '').replace(/[^0-9.]/g, '')) || 0);
+      return sum + priceNum;
+    }, 0);
     return (
-      <ClaimrLandingPage
-        onLaunchApp={() => {
-          setShowMobileLanding(false);
-          sendDailyPing();
-          dealsStore.sync(true).catch(() => {});
-          if (typeof window !== 'undefined') {
-            window.location.hash = 'app';
-          }
-        }}
-        onNavigate={(tab) => {
-          setShowMobileLanding(false);
-          sendDailyPing();
-          handleTabChange(tab as any);
-          if (typeof window !== 'undefined') {
-            window.location.hash = tab;
-          }
-        }}
-        activeDealsCount={activeDeals.length}
-        totalSavingsValue={totalSavings}
-      />
+      <React.Suspense fallback={<View style={{ flex: 1, backgroundColor: '#000000' }} />}>
+        <ClaimrLandingPage
+          onLaunchApp={() => {
+            setShowMobileLanding(false);
+            sendDailyPing();
+            dealsStore.sync(false).catch(() => {});
+            if (typeof window !== 'undefined') {
+              window.location.hash = 'app';
+            }
+          }}
+          onNavigate={(tab) => {
+            setShowMobileLanding(false);
+            sendDailyPing();
+            handleTabChange(tab as any);
+            if (typeof window !== 'undefined') {
+              window.location.hash = tab;
+            }
+          }}
+          activeDealsCount={activeDeals.length}
+          totalSavingsValue={totalSavings}
+        />
+      </React.Suspense>
     );
   }
 
@@ -897,7 +953,11 @@ export function MainApp() {
             <HomeSkeleton />
           </View>
         ) : showOnboarding ? (
-          <OnboardingScreen onComplete={handleOnboardingComplete} />
+          <ErrorBoundary>
+            <React.Suspense fallback={<HomeSkeleton />}>
+              <OnboardingScreen onComplete={handleOnboardingComplete} />
+            </React.Suspense>
+          </ErrorBoundary>
         ) : (
           <>
             {/* Full Tabs Wrapper */}
@@ -911,13 +971,17 @@ export function MainApp() {
                   ]}
                   pointerEvents={activeTab === 'home' ? 'auto' : 'none'}
                 >
-                  <HomeScreen
-                    onDealSelect={handleOpenDeal}
-                    claimedDeals={claimedDeals}
-                    userName={userName || 'Hunter'}
-                    scrollRef={homeScrollRef}
-                    onNavigateToFeed={handleNavigateToFeed}
-                  />
+                  <React.Suspense fallback={<HomeSkeleton />}>
+                    <HomeScreen
+                      onDealSelect={handleOpenDeal}
+                      claimedDeals={claimedDeals}
+                      userName={userName || 'Hunter'}
+                      scrollRef={homeScrollRef}
+                      onNavigateToFeed={handleNavigateToFeed}
+                      isDetailOpen={!!activeDetailDeal}
+                      isActive={activeTab === 'home'}
+                    />
+                  </React.Suspense>
                 </View>
                 <View
                   style={[
@@ -926,11 +990,14 @@ export function MainApp() {
                   ]}
                   pointerEvents={activeTab === 'feed' ? 'auto' : 'none'}
                 >
-                  <FeedScreen
-                    onDealSelect={handleOpenDeal}
-                    claimedDeals={claimedDeals}
-                    initialCategory={feedInitialCategory}
-                  />
+                  <React.Suspense fallback={null}>
+                    <FeedScreen
+                      onDealSelect={handleOpenDeal}
+                      claimedDeals={claimedDeals}
+                      initialCategory={feedInitialCategory}
+                      isActive={activeTab === 'feed'}
+                    />
+                  </React.Suspense>
                 </View>
                 {visitedTabs.vault && (
                   <View
@@ -940,11 +1007,14 @@ export function MainApp() {
                     ]}
                     pointerEvents={activeTab === 'vault' ? 'auto' : 'none'}
                   >
-                    <VaultScreen 
-                      onDealSelect={handleOpenDeal}
-                      claimedDeals={claimedDeals}
-                      onRemoveClaimed={handleRemoveClaimed}
-                    />
+                    <React.Suspense fallback={null}>
+                      <VaultScreen 
+                        onDealSelect={handleOpenDeal}
+                        claimedDeals={claimedDeals}
+                        onRemoveClaimed={handleRemoveClaimed}
+                        isActive={activeTab === 'vault'}
+                      />
+                    </React.Suspense>
                   </View>
                 )}
                 {visitedTabs.alerts && (
@@ -955,10 +1025,12 @@ export function MainApp() {
                     ]}
                     pointerEvents={activeTab === 'alerts' ? 'auto' : 'none'}
                   >
-                    <AlertsScreen 
-                      onDealSelect={handleOpenDeal}
-                      isActive={activeTab === 'alerts'}
-                    />
+                    <React.Suspense fallback={null}>
+                      <AlertsScreen 
+                        onDealSelect={handleOpenDeal}
+                        isActive={activeTab === 'alerts'}
+                      />
+                    </React.Suspense>
                   </View>
                 )}
                 {visitedTabs.settings && (
@@ -969,10 +1041,12 @@ export function MainApp() {
                     ]}
                     pointerEvents={activeTab === 'settings' ? 'auto' : 'none'}
                   >
-                    <SettingsScreen
-                      userName={userName}
-                      onUpdateUserName={handleUpdateUserName}
-                    />
+                    <React.Suspense fallback={null}>
+                      <SettingsScreen
+                        userName={userName}
+                        onUpdateUserName={handleUpdateUserName}
+                      />
+                    </React.Suspense>
                   </View>
                 )}
               </View>
@@ -1033,14 +1107,16 @@ export function MainApp() {
                 exiting={SlideOutRight.duration(160).easing(ReanimatedEasing.inOut(ReanimatedEasing.cubic))}
                 style={styles.detailScreenRoot}
               >
-                <DetailScreen
-                  key={activeDetailDeal.id}
-                  deal={activeDetailDeal}
-                  onClose={handleCloseDeal}
-                  onClaimed={(claimedDeal) => {
-                    dealsStore.claimDeal(claimedDeal);
-                  }}
-                />
+                <React.Suspense fallback={null}>
+                  <DetailScreen
+                    key={activeDetailDeal.id}
+                    deal={activeDetailDeal}
+                    onClose={handleCloseDeal}
+                    onClaimed={(claimedDeal) => {
+                      dealsStore.claimDeal(claimedDeal);
+                    }}
+                  />
+                </React.Suspense>
               </Reanimated.View>
             )}
 
@@ -1049,7 +1125,7 @@ export function MainApp() {
           <View style={styles.offlineOverlay}>
             <View style={styles.offlineCard}>
               <View style={styles.wifiOffIconWrapper}>
-                <WifiOff size={40} color="#ef4444" />
+                <Ionicons name="cloud-offline-outline" size={40} color="#ef4444" />
               </View>
               <Text style={styles.offlineTitle}>CONNECTION LOST</Text>
               <Text style={styles.offlineDescription}>
@@ -1086,9 +1162,11 @@ export function MainApp() {
               },
             ]}
           >
-            <OpeningAnimation
-              onFinish={() => setShowIntroAnimation(false)}
-            />
+            <React.Suspense fallback={null}>
+              <OpeningAnimation
+                onFinish={() => setShowIntroAnimation(false)}
+              />
+            </React.Suspense>
           </View>
         )}
       </View>
@@ -1214,10 +1292,12 @@ const styles = StyleSheet.create({
   screenActive: {
     opacity: 1,
     zIndex: 1,
+    display: 'flex',
   },
   screenInactive: {
     opacity: 0,
     zIndex: 0,
+    display: 'none',
   },
   tabBarContainer: {
     position: 'absolute',

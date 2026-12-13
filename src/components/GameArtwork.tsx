@@ -13,7 +13,7 @@ import { Image as ExpoImage } from 'expo-image';
 import StoreIcon from './StoreIcon';
 import { FONTS, COLORS, RADIUS } from '../theme/theme';
 import { Deal } from '../models/Deal';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 import {
   getArtSourceChain,
   isValidArtworkUrl,
@@ -41,7 +41,7 @@ export interface GameArtworkProps {
   onError?: () => void;
 }
 
-export const GameArtwork: React.FC<GameArtworkProps> = ({
+export const GameArtworkComponent: React.FC<GameArtworkProps> = ({
   deal,
   uri,
   format = 'wide',
@@ -108,12 +108,7 @@ export const GameArtwork: React.FC<GameArtworkProps> = ({
 
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [hasFailed, setHasFailed] = useState(false);
-  const [isReduceMotion, setIsReduceMotion] = useState(false);
-
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setIsReduceMotion);
-    return subscribeToReduceMotion(setIsReduceMotion);
-  }, []);
+  const isReduceMotion = useReduceMotion();
 
   useEffect(() => {
     setCandidateIndex(0);
@@ -162,9 +157,7 @@ export const GameArtwork: React.FC<GameArtworkProps> = ({
             style={[styles.fullImage, imageStyle as any]}
             contentFit={resizeMode === 'contain' ? 'contain' : 'cover'}
             contentPosition="top"
-            placeholder={Platform.OS === 'web' ? undefined : "L00000fQfQfQfQfQfQfQfQfQfQfQ"}
-            placeholderContentFit="cover"
-            transition={isReduceMotion ? undefined : { duration: 140, effect: 'cross-dissolve' }}
+            transition={Platform.OS === 'android' || isReduceMotion ? undefined : { duration: 120, effect: 'cross-dissolve' }}
             cachePolicy="memory-disk"
             priority={isHero ? 'high' : 'normal'}
             blurRadius={effectiveBlur}
@@ -182,6 +175,25 @@ export const GameArtwork: React.FC<GameArtworkProps> = ({
     </View>
   );
 };
+
+export const GameArtwork = React.memo(GameArtworkComponent, (prev, next) => {
+  return (
+    prev.uri === next.uri &&
+    prev.deal?.id === next.deal?.id &&
+    prev.deal?.resolvedImage === next.deal?.resolvedImage &&
+    prev.deal?.resolvedPoster === next.deal?.resolvedPoster &&
+    prev.deal?.image === next.deal?.image &&
+    prev.format === next.format &&
+    prev.title === next.title &&
+    prev.platform === next.platform &&
+    prev.isNsfw === next.isNsfw &&
+    prev.isHero === next.isHero &&
+    prev.showPlatformBadge === next.showPlatformBadge &&
+    prev.showBottomGradient === next.showBottomGradient &&
+    prev.blurRadius === next.blurRadius &&
+    prev.resizeMode === next.resizeMode
+  );
+});
 
 export default GameArtwork;
 

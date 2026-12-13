@@ -4,9 +4,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Deal } from '../models/Deal';
 import { classifyDeal } from './DealClassifier';
 import { fetchWithProxy } from './redditService';
-import { isDealExpired, getTimeLeft, parseDateToMs, determineClaimMethod, getCleanPlatform, extractDirectStoreUrl, classifyGiveawayHost, normalizeEpicEndDate, isThirdPartyTaskHost } from '../utils/dealUtils';
+import { isDealExpired, getTimeLeft, parseDateToMs, determineClaimMethod, getCleanPlatform, extractDirectStoreUrl, classifyGiveawayHost, normalizeEpicEndDate, isThirdPartyTaskHost, isJunkOrTaskGiveaway, isFreeToPlayOrTrial, extractKeyGiveawayMetadata, isLowQualityItchDeal, isStaleUndatedGamerPowerDlcOrLoot } from '../utils/dealUtils';
 
-const CACHE_PREFIX = 'fgf_gp_cache_v6_';
+const CACHE_PREFIX = 'fgf_gp_cache_v7_';
 const CACHE_TTL = 15 * 60 * 1000; // 15 minutes TTL
 
 function extractDomain(url: string): string {
@@ -186,12 +186,6 @@ export async function fetchGamerPowerGiveaways(
       ? 'tasks'
       : determineClaimMethod(item.instructions, item.title, item.platforms, realGiveawayUrl, id, 'gamerpower');
 
-    // End Date parsing with fallback logic
-    const isEpicDeal = !isTaskHost && (platformString.toLowerCase().includes('epic') || realGiveawayUrl.includes('epicgames.com'));
-    const expiresAt = isEpicDeal
-      ? normalizeEpicEndDate(item.end_date)
-      : (parseGamerPowerDate(item.end_date) || undefined);
-    
     const description = item.description || '';
     const instructions = item.instructions || '';
 
@@ -204,35 +198,83 @@ export async function fetchGamerPowerGiveaways(
       .replace(/\s+(?:Steam\s+Key|Steam|Key|Giveaway|Drop|Pack|Edition)\s*$/gi, '')
       .trim();
 
-    const epicMobile = resolveEpicMobileUrls(
-      cleanTitle,
-      realGiveawayUrl,
-      `${item.instructions || ''} ${item.description || ''}`,
-      platformString
-    );
-    const finalAndroidUrl = epicMobile?.androidUrl;
-    const finalIosUrl = epicMobile?.iosUrl;
+    const isExclusivelyMobile =
+      !item.platforms.toLowerCase().includes('pc') &&
+      (item.platforms.toLowerCase().includes('android') || item.platforms.toLowerCase().includes('ios') || item.platforms.toLowerCase().includes('mobile'));
+
+    const epicMobile = isExclusivelyMobile
+      ? resolveEpicMobileUrls(
+          cleanTitle,
+          realGiveawayUrl,
+          `${item.instructions || ''} ${item.description || ''}`,
+          platformString
+        )
+      : null;
+
     if (epicMobile) {
       finalType = 'mobile_game';
       if (realGiveawayUrl.includes('gamerpower.com/open') || realGiveawayUrl.includes('store.epicgames.com/mobile')) {
-        realGiveawayUrl = finalAndroidUrl || finalIosUrl || realGiveawayUrl;
+        realGiveawayUrl = epicMobile.androidUrl || epicMobile.iosUrl || realGiveawayUrl;
       }
     }
+
+    const keyMeta = extractKeyGiveawayMetadata({
+      title: item.title,
+      description: item.description,
+      instructions: item.instructions,
+    });
+
+    const isAlienware =
+      realGiveawayUrl.includes('alienwarearena.com') ||
+      (item.title || '').toLowerCase().includes('alienware') ||
+      (item.instructions || '').toLowerCase().includes('alienware') ||
+      (item.description || '').toLowerCase().includes('alienware') ||
+      (item.instructions || '').toLowerCase().includes('arp') ||
+      (item.description || '').toLowerCase().includes('arena reward points') ||
+      /\baw-\d+\b/i.test(item.title || '');
+
+    const isLenovo =
+      realGiveawayUrl.includes('gaming.lenovo.com') ||
+      (item.title || '').toLowerCase().includes('lenovo legion') ||
+      (item.instructions || '').toLowerCase().includes('lenovo');
+
+    const effectivePlatform = isAlienware
+      ? 'Alienware Arena'
+      : isLenovo
+      ? 'Lenovo Legion'
+      : epicMobile
+      ? 'Epic Games Mobile'
+      : platformString === 'PC' && item.platforms.toLowerCase().includes('epic')
+      ? 'Epic Games'
+      : platformString;
+
+    const isTaskHostFinal = isTaskHost || isAlienware || isLenovo;
+
+    // End Date parsing with fallback logic: detects Epic desktop OR mobile
+    const isEpicDeal = !isTaskHost && (
+      platformString.toLowerCase().includes('epic') ||
+      realGiveawayUrl.includes('epicgames.com') ||
+      Boolean(epicMobile) ||
+      (item.instructions || '').toLowerCase().includes('epic games')
+    );
+    const expiresAt = isEpicDeal
+      ? (normalizeEpicEndDate(item.end_date) || undefined)
+      : (parseGamerPowerDate(item.end_date) || undefined);
 
     const mappedDeal: Deal = {
       id,
       title: cleanTitle,
-      platform: epicMobile ? 'Epic Games' : platformString,
+      platform: effectivePlatform,
       type: finalType,
-      claimMethod,
-      androidUrl: finalAndroidUrl,
-      iosUrl: finalIosUrl,
+      claimMethod: isTaskHostFinal ? 'tasks' : claimMethod,
+      androidUrl: epicMobile?.androidUrl,
+      iosUrl: epicMobile?.iosUrl,
       image: item.image || item.thumbnail || undefined,
       url: realGiveawayUrl,
       giveawayUrl: realGiveawayUrl,
       storeUrl: realStoreUrl || (epicMobile ? realGiveawayUrl : undefined),
-      isEntryRequired: isTaskHost,
-      entrySiteLabel: isTaskHost ? platformString : undefined,
+      isEntryRequired: isTaskHostFinal,
+      entrySiteLabel: isTaskHostFinal ? effectivePlatform : undefined,
       author: undefined,
       description: `${description}\n\nInstructions:\n${instructions}`,
       aboutGame: description,
@@ -248,9 +290,13 @@ export async function fetchGamerPowerGiveaways(
       gamerPowerId: String(item.id),
       claimedUsers: typeof item.users === 'number' ? item.users : parseInt(item.users) || undefined,
       worth: item.worth !== 'N/A' ? item.worth : undefined,
-      endDate: isEpicDeal ? expiresAt : (item.end_date !== 'N/A' ? item.end_date : null),
-      platforms: rawPlats && rawPlats.length > 0 ? rawPlats : (isTaskHost ? [platformString] : ['PC']),
+      endDate: isEpicDeal ? (expiresAt || undefined) : (item.end_date !== 'N/A' ? item.end_date : undefined),
+      platforms: epicMobile ? ['Android', 'iOS', 'Epic Games Mobile'] : (rawPlats && rawPlats.length > 0 ? rawPlats : (isTaskHost ? [platformString] : ['PC'])),
       releaseDate: undefined,
+      isHeldMobileDeal: Boolean(epicMobile && (!epicMobile.androidUrl && !epicMobile.iosUrl)),
+      remainingKeys: keyMeta.remainingKeys,
+      requiredArp: keyMeta.requiredArp,
+      requiredTier: keyMeta.requiredTier,
     };
 
     // Store isExpired and timeLeft
@@ -261,7 +307,7 @@ export async function fetchGamerPowerGiveaways(
     }
 
     return mappedDeal;
-  });
+  }).filter((deal: Deal) => !isJunkOrTaskGiveaway(deal) && !isFreeToPlayOrTrial(deal) && !deal.isExpired && !isLowQualityItchDeal(deal) && !isStaleUndatedGamerPowerDlcOrLoot(deal));
 
   // 4. Save to cache
   try {

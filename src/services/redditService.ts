@@ -7,9 +7,14 @@ import { mergeAndDeduplicateDeals, mergeAndEnrichDeals } from './filterUtils';
 import { redditFetch, clearRedditRateLimit } from './redditFetch';
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { getGameCover, isPostRemovedByModerator, isDealExpired, getEpicWeeklyExpiry } from '../utils/dealUtils';
+import { getGameCover, isPostRemovedByModerator, isDealExpired, getEpicWeeklyExpiry, isJunkOrTaskGiveaway, isFreeToPlayOrTrial, isLowQualityItchDeal, hasActualArtwork } from '../utils/dealUtils';
 import { expiredFeedService } from './ExpiredFeedService';
 import { fetchEpicGamesPromotions } from './EpicPromotionsService';
+import { fetchCheapSharkDeals } from './CheapSharkService';
+import { fetchEpicMobileDiscovery } from './EpicMobileDiscoveryService';
+import { fetchFreeToKeepDeals } from './FreeToKeepService';
+import { fetchWithProxy } from './networkProxy';
+import { extractEpicMobileUrlsFromContent, resolveEpicMobileUrls } from './EpicMobileHelper';
 
 export interface RedditPost {
   id: string;
@@ -35,6 +40,7 @@ export interface RedditPost {
   banned_by?: string | null;
   banned_at_utc?: number | null;
   is_robot_indexable?: boolean;
+  htmlContent?: string;
 }
 
 
@@ -95,7 +101,7 @@ export function parseRedditTitle(title: string, url: string, selftext: string): 
     'lenovo.com',
     'steelseries.com',
   ];
-  
+
   const lowerUrl = url.toLowerCase();
   const lowerSelftext = selftext.toLowerCase();
   const lowerTitle = title.toLowerCase();
@@ -259,24 +265,24 @@ function parseRedditRssXml(xmlText: string): RedditPost[] {
       if (cm[1]) catMatches.push(cm[1]);
     }
     const isExpired = catMatches.some(c => /expired|ended/i.test(c)) ||
-                      entryText.includes('term="expired"') ||
-                      entryText.includes('term="Expired"') ||
-                      entryText.includes('label="Expired"');
+      entryText.includes('term="expired"') ||
+      entryText.includes('term="Expired"') ||
+      entryText.includes('label="Expired"');
     if (isExpired) {
       expiredFeedService.recordExpired(id, title, giveawayUrl);
     }
     const flair = catMatches.find(c => /expired|ended|task|nsfw/i.test(c)) || catMatches[0] || (isExpired ? 'Expired' : undefined);
 
     // Detect NSFW category term or keywords in text
-    const isNsfw = entryText.includes('term="nsfw"') || 
-                   catMatches.some(c => /nsfw|18\+/i.test(c)) ||
-                   /nsfw/i.test(title) || 
-                   /18\+/i.test(title) || 
-                   /nsfw/i.test(selftext) || 
-                   /nsfw/i.test(giveawayUrl) ||
-                   /mazakon/i.test(title) ||
-                   /tengoku/i.test(title) ||
-                   giveawayUrl.toLowerCase().includes('dlsite');
+    const isNsfw = entryText.includes('term="nsfw"') ||
+      catMatches.some(c => /nsfw|18\+/i.test(c)) ||
+      /nsfw/i.test(title) ||
+      /18\+/i.test(title) ||
+      /nsfw/i.test(selftext) ||
+      /nsfw/i.test(giveawayUrl) ||
+      /mazakon/i.test(title) ||
+      /tengoku/i.test(title) ||
+      giveawayUrl.toLowerCase().includes('dlsite');
 
     return {
       id,
@@ -295,6 +301,7 @@ function parseRedditRssXml(xmlText: string): RedditPost[] {
       isNsfw,
       flair,
       isExpired,
+      htmlContent: unescapedContent,
     };
   });
 
@@ -438,18 +445,26 @@ export function parseFeederHtml(html: string): RedditPost[] {
       coverImage = 'https:' + coverImage;
     }
 
-    const { platform, type, cleanTitle, isTask } = parseRedditTitle(rawTitle, permalink, '');
+    // Summary & selftext
+    const summaryMatch = cardContent.match(/<p[^>]*class="[^"]*dfp-post__summary[^"]*"[^>]*>([\s\S]*?)<\/p>/i);
+    const summaryRaw = summaryMatch ? summaryMatch[1] : '';
+    const feederSelftext = summaryRaw ? decodeHtmlEntities(summaryRaw).replace(/<[^>]+>/g, '').trim() : '';
+
+    const { platform, type, cleanTitle, isTask } = parseRedditTitle(rawTitle, permalink, feederSelftext);
     const isNsfw = /nsfw/i.test(rawTitle) || /18\+/i.test(rawTitle);
+
+    const giveawayUrl = extractTargetGiveawayUrl(permalink, cardContent + ' ' + summaryRaw, permalink, rawTitle);
 
     posts.push({
       id,
       title: rawTitle,
-      url: permalink,
+      url: giveawayUrl || permalink,
       permalink,
       author,
       createdAt,
-      selftext: '',
-      domain: 'reddit.com',
+      selftext: feederSelftext,
+      htmlContent: cardContent,
+      domain: extractDomain(giveawayUrl) || 'reddit.com',
       platform,
       type,
       cleanTitle,
@@ -506,8 +521,18 @@ export function parseArcticRedditPosts(items: any[]): RedditPost[] {
     .filter((item) => {
       if (item.pinned || item.stickied) return false;
       const flair = (item.link_flair_text || item.flair || '').toLowerCase();
-      if (flair.includes('expired') || flair.includes('ended')) return false;
-      return !isPostRemovedByModerator(item);
+      if (
+        flair.includes('expired') ||
+        flair.includes('ended') ||
+        flair.includes('closed') ||
+        flair.includes('exhausted') ||
+        flair.includes('always free') ||
+        flair.includes('mod post')
+      ) return false;
+      const lowerTitle = (item.title || '').toLowerCase();
+      if ((lowerTitle.startsWith('[psa]') || lowerTitle.startsWith('(psa)')) && !/prime\s*gaming|amazon\s*prime/i.test(lowerTitle)) return false;
+      if (lowerTitle.includes('[ removed') || lowerTitle.includes('[ deleted')) return false;
+      return !isPostRemovedByModerator(item) && !isDealExpired(item) && !expiredFeedService.isExpired(item);
     })
     .map((item) => {
       const rawTitle = decodeHtmlEntities(item.title || '').trim();
@@ -551,14 +576,14 @@ export function parseArcticRedditPosts(items: any[]): RedditPost[] {
       }
 
       const isNsfw = item.over_18 ||
-                     flairText.includes('nsfw') ||
-                     /nsfw/i.test(rawTitle) ||
-                     /18\+/i.test(rawTitle) ||
-                     /nsfw/i.test(selftext) ||
-                     /nsfw/i.test(giveawayUrl) ||
-                     /mazakon/i.test(rawTitle) ||
-                     /tengoku/i.test(rawTitle) ||
-                     giveawayUrl.toLowerCase().includes('dlsite');
+        flairText.includes('nsfw') ||
+        /nsfw/i.test(rawTitle) ||
+        /18\+/i.test(rawTitle) ||
+        /nsfw/i.test(selftext) ||
+        /nsfw/i.test(giveawayUrl) ||
+        /mazakon/i.test(rawTitle) ||
+        /tengoku/i.test(rawTitle) ||
+        giveawayUrl.toLowerCase().includes('dlsite');
 
       const createdAt = item.created_utc ? item.created_utc * 1000 : (item.created ? item.created * 1000 : Date.now());
 
@@ -590,82 +615,11 @@ export function parseArcticRedditPosts(items: any[]): RedditPost[] {
       if (!post.platform || post.platform.trim() === '' || post.platform.toLowerCase() === 'unknown') {
         return false;
       }
-      return !post.isExpired && !isPostRemovedByModerator(post);
+      return !post.isExpired && !isPostRemovedByModerator(post) && !isJunkOrTaskGiveaway(post);
     });
 }
 
-export const fetchWithProxy = async (targetUrl: string, timeoutMs = 5000, init?: RequestInit): Promise<Response> => {
-  const isWeb = Platform.OS === 'web';
-  const noCorsHosts = ['reddit.com', 'steampowered.com', 'epicgames.com', 'gaming.lenovo.com', 'alienwarearena.com'];
-  const isNoCorsHost = noCorsHosts.some((h) => targetUrl.toLowerCase().includes(h));
-
-  // 1. Try direct fetch if not on web, or if web but host is known to support CORS (e.g. GamerPower, Arctic Shift)
-  if (!isWeb || !isNoCorsHost) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 4000));
-      const directRes = await fetch(targetUrl, {
-        ...(init || {}),
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          ...(init?.headers || {}),
-        },
-      });
-      clearTimeout(timer);
-      if (directRes.ok) {
-        return directRes;
-      }
-    } catch {
-      // If direct fetch fails, proceed to proxy chain below
-    }
-  }
-
-  if (!isWeb) {
-    throw new Error(`Direct fetch failed for: ${targetUrl}`);
-  }
-
-  // Web CORS Proxies in order of speed and reliability:
-  // 1. Same-origin Vercel serverless function (no CORS restrictions, ultra-fast, supports GET & POST)
-  // 2. allorigins.win (public fallback, GET only)
-  // 3. codetabs.com (public fallback, GET only)
-  const isBrowser = typeof window !== 'undefined' && !!window.location;
-  const sameOriginProxy = isBrowser ? `/api/proxy?url=${encodeURIComponent(targetUrl)}` : null;
-
-  const isPost = init?.method === 'POST';
-  const proxies = [
-    ...(sameOriginProxy ? [sameOriginProxy] : []),
-    ...(!isPost
-      ? [
-          `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
-          `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`,
-        ]
-      : []),
-  ];
-
-  for (const proxyUrl of proxies) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      const res = await fetch(proxyUrl, {
-        ...(init || {}),
-        signal: controller.signal,
-        headers: {
-          Accept: '*/*',
-          ...(init?.headers || {}),
-        },
-      });
-      clearTimeout(timer);
-      if (res.ok) {
-        return res;
-      }
-    } catch {
-      // Continue to next proxy fallback
-    }
-  }
-
-  throw new Error(`All CORS proxies failed for: ${targetUrl}`);
-};
+export { fetchWithProxy } from './networkProxy';
 
 /**
  * Fallback snapshot array (empty by default so stale non-free mock drops like LISA are never injected).
@@ -687,7 +641,7 @@ export function parseRss2JsonItems(items: any[]): RedditPost[] {
     // Parse giveaway URL and image from description or content
     const desc = item.description || item.content || '';
     const unescaped = decodeHtmlEntities(desc);
-    
+
     // Target giveaway link [link]
     const giveawayLinkMatch = unescaped.match(/href="([^"]+)"[^>]*>\[link\]/) || unescaped.match(/href="([^"]+)"/);
     const candidateUrl = giveawayLinkMatch ? giveawayLinkMatch[1].replace('old.reddit.com', 'www.reddit.com') : permalink;
@@ -734,9 +688,9 @@ export function parseRss2JsonItems(items: any[]): RedditPost[] {
     const isExpired = categories.some((c) => /expired|ended/i.test(c));
 
     const isNsfw = categories.some((c) => /nsfw|18\+/i.test(c)) ||
-                   /nsfw/i.test(rawTitle) ||
-                   /18\+/i.test(rawTitle) ||
-                   /nsfw/i.test(selftext);
+      /nsfw/i.test(rawTitle) ||
+      /18\+/i.test(rawTitle) ||
+      /nsfw/i.test(selftext);
 
     return {
       id,
@@ -755,6 +709,7 @@ export function parseRss2JsonItems(items: any[]): RedditPost[] {
       isNsfw,
       flair,
       isExpired,
+      htmlContent: unescaped,
     };
   }).filter((post) => {
     if (!post.platform || post.platform.trim() === '' || post.platform.toLowerCase() === 'unknown') {
@@ -780,11 +735,11 @@ export async function fetchRedditPostsPaginated(
   limit: number = 30,
   after?: string
 ): Promise<{ posts: RedditPost[]; after?: string }> {
-  // Tier 1: Arctic Shift Live Reddit API (Full fidelity Reddit posts with exact submitted target giveaway URLs)
+  // Tier 1: Arctic Shift Live Reddit API (Fast, direct giveaway URLs, native CORS)
   try {
     const arcticUrl = `https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=FreeGameFindings&limit=${Math.max(limit, 30)}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6500);
+    const timer = setTimeout(() => controller.abort(), 4500);
     const response = await fetch(arcticUrl, {
       signal: controller.signal,
       headers: { 'Accept': 'application/json' }
@@ -802,15 +757,32 @@ export async function fetchRedditPostsPaginated(
       }
     }
   } catch (arcticErr) {
-    console.log('[RedditService] Arctic Shift API fallback...');
+    console.log('[RedditService] Arctic Shift fallback to Reddit RSS...');
   }
 
-  // Tier 2: Feeder.co live mirror
+  // Tier 2: Real-Time Official Reddit RSS
+  try {
+    const rssUrl = `https://www.reddit.com/r/FreeGameFindings/${feedType === 'new' ? 'new.rss?limit=50' : 'hot.rss?limit=50'}`;
+    const response = await (Platform.OS === 'web' ? fetchWithProxy(rssUrl, 3500) : redditFetch(rssUrl));
+    if (response && response.ok) {
+      const xml = await response.text();
+      const posts = parseRedditRssXml(xml);
+      if (posts.length > 0) {
+        console.log(`[RedditService] Successfully fetched ${posts.length} live Reddit posts from official RSS.`);
+        await clearRedditRateLimit();
+        return { posts: posts.slice(0, limit) };
+      }
+    }
+  } catch (error) {
+    // Continue
+  }
+
+  // Tier 3: Feeder.co live mirror
   try {
     const feederUrl = 'https://feeder.co/discover/00e1aed4c4/reddit-com-r-freegamefindings';
     let feederResponse: Response;
     if (Platform.OS === 'web') {
-      feederResponse = await fetchWithProxy(feederUrl, 2000);
+      feederResponse = await fetchWithProxy(feederUrl, 2500);
     } else {
       const c = new AbortController();
       const t = setTimeout(() => c.abort(), 3500);
@@ -827,25 +799,10 @@ export async function fetchRedditPostsPaginated(
       }
     }
   } catch (feederErr) {
-    console.log('[RedditService] Feeder.co direct fetch unavailable on web client, using live snapshot.');
+    // Continue to fallback
   }
 
-
-  // Tier 4: Direct Reddit RSS (native / unblocked environments)
-  try {
-    const rssUrl = `https://old.reddit.com/r/FreeGameFindings/${feedType === 'new' ? 'new/' : ''}.rss`;
-    const response = await (Platform.OS === 'web' ? fetchWithProxy(rssUrl, 2000) : redditFetch(rssUrl));
-    const xml = await response.text();
-    const posts = parseRedditRssXml(xml);
-    if (posts.length > 0) {
-      return { posts: posts.slice(0, limit) };
-    }
-  } catch (error) {
-    console.log('[RedditService] Direct Reddit RSS fallback...');
-  }
-
-  // Tier 5: Primary Curated Live Snapshot (Exact real-time mirror from Feeder.co)
-  console.log(`[RedditService] Serving ${FALLBACK_REDDIT_POSTS.length} live Feeder.co FreeGameFindings drops.`);
+  // Tier 4: Primary Curated Live Snapshot
   return { posts: FALLBACK_REDDIT_POSTS.slice(0, limit) };
 }
 
@@ -877,23 +834,70 @@ export function getCachedMergedDeals(): Deal[] | null {
  */
 export async function getStoredMergedDeals(): Promise<Deal[]> {
   if (_inMemoryMergedDeals && _inMemoryMergedDeals.length > 0) {
-    return _inMemoryMergedDeals.filter((d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d));
+    return _inMemoryMergedDeals.filter((d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d) && !isFreeToPlayOrTrial(d) && !isJunkOrTaskGiveaway(d));
   }
   try {
-    const raw = await AsyncStorage.getItem('fgf_merged_feed_cache_v5');
+    const raw = (await AsyncStorage.getItem('fgf_merged_feed_cache_v9')) || (await AsyncStorage.getItem('fgf_merged_feed_cache_v8'));
     if (raw) {
       const parsed: Deal[] = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const clean = parsed.filter((d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d));
-        _inMemoryMergedDeals = clean;
-        return clean;
+        const clean = parsed.filter((d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d) && !isFreeToPlayOrTrial(d) && !isJunkOrTaskGiveaway(d));
+        if (clean.length > 0) {
+          _inMemoryMergedDeals = clean;
+          return clean;
+        }
       }
     }
-  } catch {}
+  } catch { }
+
+  // If cold-start has no local merged cache yet, instantly hydrate from individual source caches
+  try {
+    const [gpRaw, csRaw, epicRaw, redditRaw] = await Promise.all([
+      AsyncStorage.getItem('gamerpower_giveaways_cache_v8').catch(() => null),
+      AsyncStorage.getItem('cheapshark_deals_cache_v1').catch(() => null),
+      AsyncStorage.getItem('claimr_epic_promotions_cache_v3').catch(() => null),
+      AsyncStorage.getItem('reddit_posts_cache_v8').catch(() => null),
+    ]);
+    const recovered: Deal[] = [];
+    if (gpRaw) {
+      try {
+        const parsed = JSON.parse(gpRaw);
+        const deals = Array.isArray(parsed) ? parsed : parsed?.deals;
+        if (Array.isArray(deals)) recovered.push(...deals);
+      } catch { }
+    }
+    if (csRaw) {
+      try {
+        const deals = JSON.parse(csRaw);
+        if (Array.isArray(deals)) recovered.push(...deals);
+      } catch { }
+    }
+    if (epicRaw) {
+      try {
+        const deals = JSON.parse(epicRaw);
+        if (Array.isArray(deals)) recovered.push(...deals);
+      } catch { }
+    }
+    if (redditRaw) {
+      try {
+        const posts = JSON.parse(redditRaw);
+        if (Array.isArray(posts)) {
+          for (const p of posts) {
+            recovered.push(postToBasicDeal(p));
+          }
+        }
+      } catch { }
+    }
+    const cleanRecovered = recovered.filter((d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d) && !isFreeToPlayOrTrial(d) && !isJunkOrTaskGiveaway(d));
+    if (cleanRecovered.length > 0) {
+      _inMemoryMergedDeals = cleanRecovered;
+      return cleanRecovered;
+    }
+  } catch { }
 
   // If cold-start has no local cache yet, instantly hydrate from curated live snapshot
   const initial = FALLBACK_REDDIT_POSTS.map(postToBasicDeal).filter(
-    (d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d)
+    (d) => !isDealExpired(d) && !isPostRemovedByModerator(d) && !expiredFeedService.isExpired(d) && !isJunkOrTaskGiveaway(d) && !isFreeToPlayOrTrial(d)
   );
   _inMemoryMergedDeals = initial;
   return initial;
@@ -912,28 +916,31 @@ export async function fetchMergedGameFeed(
   let redditAfterCursor: string | undefined = undefined;
   let gpDeals: Deal[] = [];
   let epicDeals: Deal[] = [];
+  let cheapSharkDeals: Deal[] = [];
+  let epicMobileDeals: Deal[] = [];
+  let ftkDeals: Deal[] = [];
   let gpFailed = false;
   let redditFetchedLive = false;
 
   const isPage1 = !after;
 
-  // Execute GamerPower, Epic Games official promotions, Reddit, and Expired flair fetch concurrently in parallel
-  const [gpResult, redditResult, epicResult] = await Promise.allSettled([
+  // Execute Direct REST Stores (GamerPower, Epic Promotions, CheapShark, Epic Mobile Discovery, FreeToKeep) and Supplemental Reddit in parallel
+  const [gpResult, redditResult, expiredResult, epicResult, cheapSharkResult, epicMobileResult, ftkResult] = await Promise.allSettled([
     fetchGamerPowerGiveaways(150, undefined, undefined, forceRefresh),
     (async () => {
       if (isPage1) {
-        const lastFetchStr = await AsyncStorage.getItem('reddit_last_fetch_timestamp_v6');
+        const lastFetchStr = await AsyncStorage.getItem('reddit_last_fetch_timestamp_v8');
         const lastFetch = lastFetchStr ? Number(lastFetchStr) : 0;
         const now = Date.now();
         const cooldownMs = 5 * 60 * 1000; // 5 minutes
 
         if (!forceRefresh && now - lastFetch < cooldownMs) {
-          const cachedStr = await AsyncStorage.getItem('reddit_posts_cache_v6');
+          const cachedStr = await AsyncStorage.getItem('reddit_posts_cache_v8');
           if (cachedStr) {
             try {
               const parsed = JSON.parse(cachedStr);
               if (Array.isArray(parsed) && parsed.length > 0) {
-                const clean = parsed.filter((p: RedditPost) => !isPostRemovedByModerator(p) && !expiredFeedService.isExpired(p));
+                const clean = parsed.filter((p: RedditPost) => !isPostRemovedByModerator(p) && !expiredFeedService.isExpired(p) && !isJunkOrTaskGiveaway(p));
                 console.log(`[RedditService] Loaded ${clean.length} Reddit posts from cache.`);
                 return { posts: clean, after: undefined, fromCache: true };
               }
@@ -947,6 +954,9 @@ export async function fetchMergedGameFeed(
     })(),
     expiredFeedService.getExpiredPostIds(forceRefresh),
     fetchEpicGamesPromotions(forceRefresh),
+    fetchCheapSharkDeals(forceRefresh),
+    fetchEpicMobileDiscovery(forceRefresh),
+    fetchFreeToKeepDeals(forceRefresh),
   ]);
 
   // Handle GamerPower result
@@ -962,43 +972,95 @@ export async function fetchMergedGameFeed(
     epicDeals = epicResult.value;
   }
 
+  // Handle CheapShark result
+  if (cheapSharkResult.status === 'fulfilled' && Array.isArray(cheapSharkResult.value)) {
+    cheapSharkDeals = cheapSharkResult.value;
+  }
+
+  // Handle Epic Mobile Discovery result
+  if (epicMobileResult.status === 'fulfilled' && Array.isArray(epicMobileResult.value)) {
+    epicMobileDeals = epicMobileResult.value;
+  }
+
+  // Handle FreeToKeep result (covers Stove, direct store claims, and verified 100% off promotions)
+  if (ftkResult.status === 'fulfilled' && Array.isArray(ftkResult.value)) {
+    ftkDeals = ftkResult.value;
+  }
+
   // Handle Reddit result
   if (redditResult.status === 'fulfilled') {
     const res = redditResult.value;
-    redditPosts = (res.posts || []).filter((p: RedditPost) => !isPostRemovedByModerator(p) && !expiredFeedService.isExpired(p));
+    redditPosts = (res.posts || []).filter((p: RedditPost) => !isPostRemovedByModerator(p) && !expiredFeedService.isExpired(p) && !isJunkOrTaskGiveaway(p));
     redditAfterCursor = res.after;
     if (isPage1 && !(res as any).fromCache && redditPosts.length > 0) {
       redditFetchedLive = true;
-      await AsyncStorage.setItem('reddit_posts_cache_v6', JSON.stringify(redditPosts));
-      await AsyncStorage.setItem('reddit_last_fetch_timestamp_v6', String(Date.now()));
+      await AsyncStorage.setItem('reddit_posts_cache_v8', JSON.stringify(redditPosts));
+      await AsyncStorage.setItem('reddit_last_fetch_timestamp_v8', String(Date.now()));
     }
   } else {
     console.warn('[RedditService] Supplemental Reddit fetch failed:', redditResult.reason);
   }
 
-  // Convert Reddit posts to basic Deals
-  const redditDeals = redditPosts.map(postToBasicDeal);
+  // Convert Reddit posts to basic Deals (generating companion Epic Mobile deals when flaired "Mobile Too")
+  const redditDeals: Deal[] = [];
+  for (const post of redditPosts) {
+    const basicDeal = postToBasicDeal(post);
+    redditDeals.push(basicDeal);
 
-  // Merge & Enrich (Epic Official + GamerPower + Reddit)
-  const baseDeals = [...epicDeals, ...gpDeals];
+    const flairText = (post.flair || (post as any).link_flair_text || '').toLowerCase();
+    const isEpicDeal = (basicDeal.platform || '').toLowerCase().includes('epic') || (post.title || '').toLowerCase().includes('epic');
+    const hasMobileCompanion = flairText.includes('mobile too') || flairText.includes('mobile also') || /mobile too/i.test(post.title || '');
+
+    if (isEpicDeal && hasMobileCompanion && basicDeal.platform !== 'Epic Games Mobile') {
+      const epicMobileUrls = resolveEpicMobileUrls(
+        post.cleanTitle || post.title,
+        post.url,
+        `${post.selftext || ''} ${post.htmlContent || ''}`,
+        post.platform
+      );
+
+      const mobileDeal: Deal = {
+        ...basicDeal,
+        id: `${post.id}_mobile`,
+        title: basicDeal.title,
+        platform: 'Epic Games Mobile',
+        platforms: ['Android', 'iOS', 'Epic Games Mobile'],
+        type: 'mobile_game',
+        androidUrl: epicMobileUrls?.androidUrl,
+        iosUrl: epicMobileUrls?.iosUrl,
+        url: epicMobileUrls?.androidUrl || epicMobileUrls?.iosUrl || post.url,
+        giveawayUrl: epicMobileUrls?.androidUrl || epicMobileUrls?.iosUrl || post.url,
+        storeUrl: epicMobileUrls?.androidUrl || epicMobileUrls?.iosUrl || undefined,
+        isHeldMobileDeal: !epicMobileUrls?.androidUrl && !epicMobileUrls?.iosUrl,
+      };
+
+      redditDeals.push(mobileDeal);
+    }
+  }
+
+  // Merge & Enrich (Tier 1 Direct Stores: Epic Desktop + Epic Mobile + CheapShark + GamerPower + FreeToKeep | Tier 2: Reddit)
+  const baseDeals = [...epicDeals, ...epicMobileDeals, ...cheapSharkDeals, ...gpDeals, ...ftkDeals];
   const uniqueDeals = mergeAndEnrichDeals(baseDeals, redditDeals);
 
-  // Mark deals expired according to isDealExpired (checks date arithmetic and ExpiredFeedService)
+  // Filter out any deals that are expired according to isDealExpired, Reddit flairs, date arithmetic, ExpiredFeedService, or Free-to-Play
   const canonicalDeals = uniqueDeals
-    .filter((deal) => !isPostRemovedByModerator(deal) && !expiredFeedService.isExpired(deal))
-    .map((deal) => {
-      const expired = deal.isExpired || deal.expiryStatus === 'EXPIRED' || isDealExpired(deal);
-      return expired
-        ? { ...deal, isExpired: true, expiryStatus: 'EXPIRED' as const }
-        : deal;
+    .filter((deal) => {
+      if (!deal) return false;
+      if (isJunkOrTaskGiveaway(deal)) return false;
+      if (isFreeToPlayOrTrial(deal)) return false;
+      if (isLowQualityItchDeal(deal)) return false;
+      if (!hasActualArtwork(deal)) return false;
+      if (isPostRemovedByModerator(deal) || expiredFeedService.isExpired(deal)) return false;
+      if (deal.isExpired === true || deal.expiryStatus === 'EXPIRED') return false;
+      if (isDealExpired(deal)) return false;
+      return true;
     });
 
-  console.log(`[RedditService] Merged feed: ${epicDeals.length} Epic + ${gpDeals.length} GamerPower + ${redditPosts.length} Reddit posts => ${canonicalDeals.length} canonical deals.`);
+  console.log(`[MergedFeed] Direct Stores: ${epicDeals.length} Epic + ${epicMobileDeals.length} Epic Mobile + ${cheapSharkDeals.length} CheapShark + ${gpDeals.length} GamerPower + ${ftkDeals.length} FreeToKeep | Supplemental: ${redditPosts.length} Reddit => ${canonicalDeals.length} canonical deals.`);
 
-  // Cache merged feed so Vault and all app screens share the exact same canonical feed data
+  // Keep latest canonical deals in memory (AsyncStorage write is handled once by dealsStore)
   if (isPage1 && canonicalDeals.length > 0) {
     _inMemoryMergedDeals = canonicalDeals;
-    AsyncStorage.setItem('fgf_merged_feed_cache_v5', JSON.stringify(canonicalDeals)).catch(() => {});
   }
 
   return {
@@ -1020,8 +1082,26 @@ function parseRedditJson(data: any): RedditPost[] {
       // Exclude pinned posts (moderator announcements)
       if (child.data.pinned || child.data.stickied) return false;
       const flair = (child.data.link_flair_text || '').toLowerCase();
-      if (flair.includes('expired') || flair.includes('ended')) return false;
-      return !isPostRemovedByModerator(child.data);
+      if (
+        flair.includes('expired') ||
+        flair.includes('ended') ||
+        flair.includes('closed') ||
+        flair.includes('exhausted') ||
+        flair.includes('always free') ||
+        flair.includes('free to play') ||
+        flair.includes('f2p') ||
+        flair.includes('free weekend') ||
+        flair.includes('weekend') ||
+        flair.includes('trial') ||
+        flair.includes('delisted') ||
+        flair.includes('mod post')
+      ) return false;
+      const lowerTitle = (child.data.title || '').toLowerCase();
+      if ((lowerTitle.startsWith('[psa]') || lowerTitle.startsWith('(psa)')) && !/prime\s*gaming|amazon\s*prime/i.test(lowerTitle)) return false;
+      if (lowerTitle.includes('[ removed') || lowerTitle.includes('[ deleted')) return false;
+      if (isJunkOrTaskGiveaway(child.data)) return false;
+      if (isFreeToPlayOrTrial(child.data)) return false;
+      return !isPostRemovedByModerator(child.data) && !expiredFeedService.isExpired(child.data);
     })
     .map((child: any) => {
       const d = child.data;
@@ -1059,13 +1139,13 @@ function parseRedditJson(data: any): RedditPost[] {
       const isExpired = (flair || '').toLowerCase().includes('expired') || (flair || '').toLowerCase().includes('ended');
 
       const isNsfw = d.over_18 ||
-                     /nsfw/i.test(d.title || '') ||
-                     /18\+/i.test(d.title || '') ||
-                     /nsfw/i.test(selftext) ||
-                     /nsfw/i.test(url) ||
-                     /mazakon/i.test(d.title || '') ||
-                     /tengoku/i.test(d.title || '') ||
-                     url.toLowerCase().includes('dlsite');
+        /nsfw/i.test(d.title || '') ||
+        /18\+/i.test(d.title || '') ||
+        /nsfw/i.test(selftext) ||
+        /nsfw/i.test(url) ||
+        /mazakon/i.test(d.title || '') ||
+        /tengoku/i.test(d.title || '') ||
+        url.toLowerCase().includes('dlsite');
 
       return {
         id: d.id,
@@ -1094,7 +1174,7 @@ function parseRedditJson(data: any): RedditPost[] {
       if (!post.platform || post.platform.trim() === '' || post.platform.toLowerCase() === 'unknown') {
         return false;
       }
-      return !post.isExpired && !isPostRemovedByModerator(post);
+      return !post.isExpired && !isPostRemovedByModerator(post) && !isJunkOrTaskGiveaway(post);
     });
 }
 
@@ -1105,13 +1185,13 @@ function parseRedditJson(data: any): RedditPost[] {
 function selectBestBotComment(xmlText: string, postTitle?: string): { body: string; storeUrl: string | null } | null {
   const entries = xmlText.split('<entry>');
   entries.shift(); // remove header feed metadata
-  
+
   const candidates: Array<{ body: string; storeUrl: string | null; score: number }> = [];
 
   for (const entryText of entries) {
     const authorMatch = entryText.match(/<author><name>([^<]+)<\/name>/);
     const author = authorMatch ? authorMatch[1].trim() : '';
-    
+
     if (author.toLowerCase().includes('fgf_info_bot')) {
       const contentMatch = entryText.match(/<content type="html">([\s\S]*?)<\/content>/);
       if (contentMatch) {
@@ -1132,12 +1212,12 @@ function selectBestBotComment(xmlText: string, postTitle?: string): { body: stri
         for (const m of hrefMatches) {
           const href = m[1];
           if (/store\.steampowered\.com\/app\/\d+/i.test(href) ||
-              /www\.gog\.com\/(en\/)?game\//i.test(href)) {
+            /www\.gog\.com\/(en\/)?game\//i.test(href)) {
             storeUrl = href;
             break;
           }
         }
-          
+
         // Strip HTML tags to get raw markdown/text, preserving block newlines
         const withBlockNewlines = html.replace(/<\/?(p|div|br|li|tr|h[1-6]|ul|ol)[^>]*>/gi, '\n');
         const body = withBlockNewlines
@@ -1189,11 +1269,13 @@ function selectBestBotComment(xmlText: string, postTitle?: string): { body: stri
 export interface BotCommentResult {
   body: string;
   storeUrl: string | null;
+  androidUrl?: string;
+  iosUrl?: string;
 }
 
 /**
  * Fetches the helper bot comment (from FGF_Info_Bot) for a given post using ONLY comments RSS.
- * Returns both the cleaned text body and the extracted Steam/GOG store URL.
+ * Returns both the cleaned text body, extracted Steam/GOG store URL, and any Epic mobile Android/iOS links found in comments.
  */
 export async function fetchBotComment(postId: string, postTitle?: string, redditUrl?: string): Promise<BotCommentResult | null> {
   let finalPostId = postId;
@@ -1210,15 +1292,34 @@ export async function fetchBotComment(postId: string, postTitle?: string, reddit
       return null;
     }
   }
-  
+
   const targetUrl = `https://old.reddit.com/comments/${finalPostId}/.rss`;
-  
+
   try {
     console.log(`[RedditService] Fetching comments RSS for post ${postId} directly...`);
     // redditFetch handles 429 backoff – throws if rate-limited or unrecoverable
     const response = await redditFetch(targetUrl);
     const xmlText = await response.text();
-    return selectBestBotComment(xmlText, postTitle);
+    const botResult = selectBestBotComment(xmlText, postTitle);
+    const mobileUrls = extractEpicMobileUrlsFromContent(xmlText);
+
+    if (!botResult) {
+      if (mobileUrls.androidUrl || mobileUrls.iosUrl) {
+        return {
+          body: '',
+          storeUrl: null,
+          androidUrl: mobileUrls.androidUrl,
+          iosUrl: mobileUrls.iosUrl,
+        };
+      }
+      return null;
+    }
+
+    return {
+      ...botResult,
+      androidUrl: mobileUrls.androidUrl,
+      iosUrl: mobileUrls.iosUrl,
+    };
   } catch (error) {
     console.warn(`[RedditService] Failed to fetch comments RSS for post ${postId}:`, error);
     return null;
@@ -1276,10 +1377,15 @@ export async function checkRedditPostsStatus(postIds: string[]): Promise<Map<str
           returnedIds.add(cleanId);
           const rawId = cleanToRaw.get(cleanId) || cleanId;
 
+          const flair = (item.link_flair_text || item.flair || '').toLowerCase();
+          const isExpiredFlair = flair.includes('expired') || flair.includes('ended') || flair.includes('closed') || flair.includes('exhausted');
+
           const isRemoved =
             isPostRemovedByModerator(item) ||
+            isExpiredFlair ||
+            isDealExpired(item) ||
+            expiredFeedService.isExpired(item) ||
             item._meta?.was_deleted_later === true ||
-            (item._meta?.removal_type && item._meta.removal_type !== 'none') ||
             item.author === '[deleted]' ||
             item.selftext === '[removed]' ||
             item.selftext === '[deleted]' ||
@@ -1288,36 +1394,38 @@ export async function checkRedditPostsStatus(postIds: string[]): Promise<Map<str
 
           if (isRemoved) {
             results.set(rawId, 'removed');
-            expiredFeedService.recordExpired(cleanId, item.title, item.url);
+            expiredFeedService.recordExpired(cleanId);
           } else {
             results.set(rawId, 'active');
           }
         }
 
-        // For IDs not returned by Arctic Shift, verify if gone/deleted
-        for (const cleanId of chunk) {
-          const lowerClean = cleanId.toLowerCase();
-          if (!returnedIds.has(lowerClean)) {
-            const rawId = cleanToRaw.get(lowerClean) || cleanId;
-            try {
-              const rssUrl = `https://old.reddit.com/r/FreeGameFindings/comments/${cleanId}.rss`;
-              const rssRes = await (Platform.OS === 'web' ? fetchWithProxy(rssUrl, 3000) : fetch(rssUrl));
-              if (rssRes.status === 404) {
-                results.set(rawId, 'removed');
-                expiredFeedService.recordExpired(cleanId);
-              } else if (rssRes.ok) {
-                const text = await rssRes.text();
-                if (text.includes('[removed]') || text.includes('[deleted]') || text.includes('removed by moderator')) {
+        // For IDs not returned by Arctic Shift, verify if gone/deleted concurrently in small pools
+        const missingIds = chunk.filter((cleanId) => !returnedIds.has(cleanId.toLowerCase()));
+        for (let m = 0; m < missingIds.length; m += 4) {
+          await Promise.all(
+            missingIds.slice(m, m + 4).map(async (cleanId) => {
+              const rawId = cleanToRaw.get(cleanId.toLowerCase()) || cleanId;
+              try {
+                const rssUrl = `https://old.reddit.com/r/FreeGameFindings/comments/${cleanId}.rss`;
+                const rssRes = await (Platform.OS === 'web' ? fetchWithProxy(rssUrl, 3000) : fetch(rssUrl));
+                if (rssRes.status === 404) {
                   results.set(rawId, 'removed');
                   expiredFeedService.recordExpired(cleanId);
-                } else {
-                  results.set(rawId, 'active');
+                } else if (rssRes.ok) {
+                  const text = await rssRes.text();
+                  if (text.includes('[removed]') || text.includes('[deleted]') || text.includes('removed by moderator')) {
+                    results.set(rawId, 'removed');
+                    expiredFeedService.recordExpired(cleanId);
+                  } else {
+                    results.set(rawId, 'active');
+                  }
                 }
+              } catch {
+                // Network timeout, leave alone
               }
-            } catch {
-              // Network timeout, leave alone
-            }
-          }
+            })
+          );
         }
       }
     } catch (e) {

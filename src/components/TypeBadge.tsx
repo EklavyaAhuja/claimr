@@ -20,8 +20,8 @@ export default function TypeBadge({ type = 'full_game', style, textStyle, size =
     label = 'BETA';
   } else if (t === 'loot' || t === 'item') {
     label = 'LOOT';
-  } else if (t === 'mobile_game') {
-    label = 'MOBILE';
+  } else if (t === 'mobile_game' || t === 'mobile') {
+    label = 'MOBILE GAME';
   } else {
     label = 'GAME';
   }

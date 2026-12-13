@@ -21,6 +21,8 @@ import {
   Keyboard,
   AppState,
   Linking,
+  ToastAndroid,
+  Alert,
 } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 import { ContainedModal } from '../components/ContainedModal';
@@ -29,19 +31,23 @@ import { useKeyboardHandler } from 'react-native-keyboard-controller';
 import { runOnJS } from 'react-native-reanimated';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { hapticFeedback } from '../utils/haptics';
-import { checkIsReduceMotionEnabled, subscribeToReduceMotion } from '../utils/motion';
+import { useReduceMotion } from '../utils/motion';
 import { Deal } from '../models/Deal';
 import { dealsStore, FeedFilters, STORE_OPTIONS } from '../services/dealsStore';
 import { updateCheckerService, UpdateInfo } from '../services/updateCheckerService';
-import { useAppClockMinutes } from '../services/appClock';
+import SyncUpdatedText from '../components/SyncUpdatedText';
 import {
   clearSessionFailedUrls,
   parseDateToMs,
   getTimeLeft,
   cleanDisplayTitle,
   isThirdPartyTaskHost,
+  isDealExpired,
+  getStoreDisplayName,
+  cleanReviewScoreLabel,
 } from '../utils/dealUtils';
 import { FONTS, COLORS, RADIUS } from '../theme/theme';
+import { PRIME_GAMING_CONFIG } from '../config/primeGaming';
 import GameArtwork from '../components/GameArtwork';
 import StoreIcon, { storeShortName } from '../components/StoreIcon';
 import { formatRetailPrice } from '../components/Price';
@@ -50,6 +56,7 @@ import { FeedSkeleton, useSkeletonDisplay } from '../components/LootSkeleton';
 import AnimatedSyncHairline from '../components/AnimatedSyncHairline';
 import AnimatedCardEntrance from '../components/AnimatedCardEntrance';
 import MonospacePullTicker from '../components/MonospacePullTicker';
+import { useNotifBanner } from '../utils/useNotifBanner';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from '../utils/useSafeAreaInsets';
 
@@ -248,6 +255,33 @@ function ShelfCard({
     onPress();
   }, [isGated, onPress]);
 
+  const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
+  const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
+  const storeDisplayName = getStoreDisplayName(deal);
+
+  const handleDirectClaimPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      if (directStoreUrl) {
+        Linking.openURL(directStoreUrl).catch(() => { });
+      }
+    },
+    [directStoreUrl]
+  );
+
+  const handleDirectClaimLongPress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      const label = isClaimed ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(label, ToastAndroid.SHORT);
+      } else {
+        Alert.alert(label);
+      }
+    },
+    [isClaimed, storeDisplayName]
+  );
+
   // Prime Gaming notice pinned card
   if (deal.isBundleNotice) {
     return (
@@ -267,7 +301,7 @@ function ShelfCard({
           onTouchCancel={handlePressOut}
           unstable_pressDelay={0}
           style={[styles.cardPressable, { width: cardW }]}
-          accessibilityRole="button"
+          accessibilityRole={Platform.OS === 'web' ? undefined : 'button'}
           accessibilityLabel="Open Prime Gaming notice"
         >
           {/* 16:9 Art Surface */}
@@ -280,10 +314,16 @@ function ShelfCard({
                 backgroundColor: '#121216',
                 justifyContent: 'center',
                 alignItems: 'center',
+                overflow: 'hidden',
               },
             ]}
           >
             <StoreIcon store="prime" size={28} color="#EDEDEB" />
+            <ExpoImage
+              source={{ uri: PRIME_GAMING_CONFIG.THUMBNAIL_URL }}
+              style={StyleSheet.absoluteFill}
+              contentFit="cover"
+            />
           </View>
 
           {/* Info Block */}
@@ -331,6 +371,7 @@ function ShelfCard({
     typeof deal.steamRatingPercent === 'number' &&
     deal.steamRatingPercent > 0 &&
     (deal.steamReviewCount ? deal.steamReviewCount >= 10 : true);
+  const reviewLabel = cleanReviewScoreLabel(deal.reviewScore, deal.steamRatingPercent);
 
   return (
     <>
@@ -350,7 +391,7 @@ function ShelfCard({
           onTouchCancel={handlePressOut}
           unstable_pressDelay={0}
           style={[styles.cardPressable, { width: cardW }]}
-          accessibilityRole="button"
+          accessibilityRole={Platform.OS === 'web' ? undefined : 'button'}
           accessibilityLabel={`${deal.title}${isClaimed ? ', claimed' : ''}`}
         >
           {/* Top 16:9 Art Surface (radius 6, no text or badges on top) */}
@@ -376,6 +417,27 @@ function ShelfCard({
                 style={StyleSheet.absoluteFill}
               />
             )}
+            {!isGated && directStoreUrl && !deal.isBundleNotice && (
+              <Pressable
+                onPress={handleDirectClaimPress}
+                onLongPress={handleDirectClaimLongPress}
+                hitSlop={{ top: 7, bottom: 7, left: 7, right: 7 }}
+                style={({ pressed }) => [
+                  styles.quickClaimBtn,
+                  isClaimed && styles.quickClaimBtnClaimed,
+                  pressed && styles.quickClaimBtnPressed,
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={isClaimed ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+                accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
+              >
+                {isClaimed ? (
+                  <Ionicons name="checkmark" size={15} color="#D4D4D8" />
+                ) : (
+                  <StoreIcon store={deal.platform} size={13} color="#EDEDEB" />
+                )}
+              </Pressable>
+            )}
           </View>
 
           {/* Info Block */}
@@ -392,7 +454,7 @@ function ShelfCard({
                 {hasRealRating ? (
                   <>
                     <Text style={styles.cardRatingBright}>
-                      <Ionicons name="star" size={9} color="#EDEDEB" /> {deal.steamRatingPercent}%{deal.reviewScore ? ` ${deal.reviewScore}` : ''}
+                      <Ionicons name="star" size={9} color="#EDEDEB" /> {deal.steamRatingPercent}%{reviewLabel ? ` ${reviewLabel}` : ''}
                     </Text>
                     <Text style={styles.cardMetaDot}>  ·  </Text>
                   </>
@@ -402,6 +464,9 @@ function ShelfCard({
                   isNew ? 'NEW' : null,
                   deal.type === 'dlc' ? 'DLC' : deal.type === 'beta' ? 'BETA' : null,
                   deal.claimMethod === 'tasks' ? 'TASKS' : null,
+                  typeof deal.remainingKeys === 'number' && deal.remainingKeys > 0 ? `${deal.remainingKeys.toLocaleString()} KEYS` : null,
+                  typeof deal.requiredArp === 'number' && deal.requiredArp > 0 ? `${deal.requiredArp} ARP` : null,
+                  deal.requiredTier ? deal.requiredTier.toUpperCase() : null,
                 ].filter(Boolean).join('  ·  ')}
               </Text>
             </View>
@@ -410,7 +475,6 @@ function ShelfCard({
             <View style={styles.cardRow3}>
               {isClaimed ? (
                 <View style={styles.claimedRow}>
-                  <Ionicons name="checkmark" size={11} color="#8E8E93" />
                   <Text numberOfLines={1} style={styles.claimedPlainText}>
                     Claimed
                   </Text>
@@ -451,6 +515,27 @@ function ShelfCard({
     </>
   );
 }
+
+function areShelfCardPropsEqual(prev: ShelfCardProps, next: ShelfCardProps) {
+  return (
+    prev.deal.id === next.deal.id &&
+    prev.deal.title === next.deal.title &&
+    prev.deal.image === next.deal.image &&
+    prev.deal.resolvedImage === next.deal.resolvedImage &&
+    prev.deal.worth === next.deal.worth &&
+    prev.deal.steamRatingPercent === next.deal.steamRatingPercent &&
+    prev.deal.is18Plus === next.deal.is18Plus &&
+    prev.cardW === next.cardW &&
+    prev.cardH === next.cardH &&
+    prev.artH === next.artH &&
+    prev.infoH === next.infoH &&
+    prev.isNew === next.isNew &&
+    prev.isClaimed === next.isClaimed &&
+    prev.reduceMotion === next.reduceMotion
+  );
+}
+
+const MemoizedShelfCard = React.memo(ShelfCard, areShelfCardPropsEqual);
 
 // ─── FlatList Item Types & Row Representation ─────────────────────────────────
 type FeedRowItem =
@@ -520,7 +605,7 @@ function ShelfRowComponent({
             contentContainerStyle={{ gap: 12, paddingRight: 20 }}
           >
             {item.deals.map((deal) => (
-              <ShelfCard
+              <MemoizedShelfCard
                 key={deal.id}
                 deal={deal}
                 cardW={cardW}
@@ -559,7 +644,7 @@ function ShelfRowComponent({
             reduceMotion={reduceMotion}
             enabled={isInitialEntrance}
           >
-            <ShelfCard
+            <MemoizedShelfCard
               deal={deal}
               cardW={cardW}
               cardH={cardH}
@@ -671,6 +756,14 @@ function FeedScreen({
   );
   const [nativeUpdateDismissed, setNativeUpdateDismissed] = useState(false);
 
+  // Deal Alerts banner state
+  const {
+    hasNotifPermission,
+    isNotifBannerDismissed,
+    handleEnableNotifications,
+    handleDismissNotifBanner,
+  } = useNotifBanner();
+
   useEffect(() => {
     const unsub = updateCheckerService.subscribe((info) => {
       setNativeUpdate(info);
@@ -681,7 +774,7 @@ function FeedScreen({
       }
     });
 
-    updateCheckerService.checkForUpdate().catch(() => {});
+    updateCheckerService.checkForUpdate().catch(() => { });
     return unsub;
   }, []);
 
@@ -691,12 +784,8 @@ function FeedScreen({
   const sheetAnim = useRef(new Animated.Value(Dimensions.get('window').height)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
 
-  // Reduced motion support
-  const [reduceMotion, setReduceMotion] = useState(false);
-  useEffect(() => {
-    checkIsReduceMotionEnabled().then(setReduceMotion);
-    return subscribeToReduceMotion(setReduceMotion);
-  }, []);
+  // Reduced motion support (shared global listener)
+  const reduceMotion = useReduceMotion();
 
   // First-launch list entrance (Part 2 Item b: initial cards rise 16px and fade in with 60ms stagger)
   const [entranceTrigger, setEntranceTrigger] = useState(!hasAnimatedFeedFirstLaunch);
@@ -772,7 +861,7 @@ function FeedScreen({
     } else {
       // Feed lost focus: write now, reset new state
       if (activeVisitTimeRef.current !== null) {
-        AsyncStorage.setItem(LAST_FEED_VISIT_KEY, String(Date.now())).catch(() => {});
+        AsyncStorage.setItem(LAST_FEED_VISIT_KEY, String(Date.now())).catch(() => { });
         activeVisitTimeRef.current = null;
         newIdsSetRef.current.clear();
         setNewDealIdsState({});
@@ -784,7 +873,7 @@ function FeedScreen({
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextAppState) => {
       if (nextAppState.match(/inactive|background/) && isActiveRef.current) {
-        AsyncStorage.setItem(LAST_FEED_VISIT_KEY, String(Date.now())).catch(() => {});
+        AsyncStorage.setItem(LAST_FEED_VISIT_KEY, String(Date.now())).catch(() => { });
       }
     });
     return () => sub.remove();
@@ -808,8 +897,7 @@ function FeedScreen({
       // If deals arrived while on Feed, add any new ones to newIdsSetRef (never leaves "new" during visit)
       if (activeVisitTimeRef.current !== null) {
         const currentActive = dealsStore.getActiveDeals();
-        let changed = false;
-        const newMap = { ...newDealIdsState };
+        const added: string[] = [];
         for (const d of currentActive) {
           const isDead = isDealExpiredOrDead(d);
           const isOld =
@@ -823,18 +911,21 @@ function FeedScreen({
             !newIdsSetRef.current.has(d.id)
           ) {
             newIdsSetRef.current.add(d.id);
-            newMap[d.id] = true;
-            changed = true;
+            added.push(d.id);
           }
         }
-        if (changed) {
-          setNewDealIdsState(newMap);
+        if (added.length > 0) {
+          setNewDealIdsState((prev) => {
+            const next = { ...prev };
+            for (const id of added) next[id] = true;
+            return next;
+          });
         }
       }
     });
 
     return () => unsubscribe();
-  }, [newDealIdsState]);
+  }, []);
 
   // Catch up when Feed tab becomes active
   useEffect(() => {
@@ -857,7 +948,12 @@ function FeedScreen({
         if (v5Raw) {
           const saved = JSON.parse(v5Raw);
           if (Array.isArray(saved.stores) && saved.stores.length > 0) {
-            setSelectedStores(saved.stores);
+            const normalized = saved.stores.map((s: string) => {
+              const sLower = (s || '').toLowerCase();
+              if (sLower === 'epic_mobile' || sLower === 'epic mobile' || sLower === 'epic games mobile') return 'epic';
+              return s;
+            });
+            setSelectedStores(Array.from(new Set(normalized)));
           }
           if (Array.isArray(saved.types) && saved.types.length > 0) {
             setSelectedTypes(saved.types);
@@ -879,7 +975,9 @@ function FeedScreen({
         }
         if (v4Raw) {
           const saved = JSON.parse(v4Raw);
-          const migratedStores = saved.store && saved.store !== 'all' ? [saved.store] : ['all'];
+          const rawStore = saved.store && saved.store !== 'all' ? saved.store : 'all';
+          const normalizedStore = (rawStore.toLowerCase() === 'epic_mobile' || rawStore.toLowerCase() === 'epic mobile' || rawStore.toLowerCase() === 'epic games mobile') ? 'epic' : rawStore;
+          const migratedStores = [normalizedStore];
           const migratedTypes = saved.type && saved.type !== 'all' ? [saved.type] : ['all'];
           const migratedClaimMethods =
             saved.claimMethod && saved.claimMethod !== 'any' ? [saved.claimMethod] : ['any'];
@@ -901,7 +999,7 @@ function FeedScreen({
             })
           );
         }
-      } catch {}
+      } catch { }
     })();
   }, []);
 
@@ -928,7 +1026,7 @@ function FeedScreen({
         claimMethods: selectedClaimMethods,
         sortId: SORTS[sortIndex]?.id || 'new',
       })
-    ).catch(() => {});
+    ).catch(() => { });
   }, [selectedStores, selectedTypes, selectedClaimMethods, sortIndex]);
 
   // Pull-to-refresh
@@ -1049,32 +1147,47 @@ function FeedScreen({
   );
 
   const activeDeals = dealsStore.getActiveDeals();
-  const liveCount = activeDeals.length;
-  const filteredDeals = useMemo(() => dealsStore.getFeedResults(currentFilters), [currentFilters, activeDeals]);
+  const liveCount = useMemo(() => {
+    return activeDeals.filter(
+      (d) => !dealsStore.isDealExpiredForView(d) && !d.isExpired && d.expiryStatus !== 'EXPIRED'
+    ).length;
+  }, [activeDeals]);
+  const filteredDeals = useMemo(
+    () => dealsStore.getFeedResults(currentFilters).filter((d) => !dealsStore.isDealExpiredForView(d) && !d.isExpired && d.expiryStatus !== 'EXPIRED'),
+    [currentFilters, activeDeals]
+  );
   const filterCounts = useMemo(() => dealsStore.getFilterCounts(currentFilters), [currentFilters, activeDeals]);
-
-  const nowMs = useAppClockMinutes();
-  const lastSync = dealsStore.getLastSyncTimestamp();
   const isOffline = dealsStore.isOffline();
-  const updatedText = useMemo(() => {
-    if (!lastSync) return 'Updated just now';
-    const diffMins = Math.floor((nowMs - lastSync) / 60000);
-    if (diffMins <= 0) return 'Updated just now';
-    if (diffMins === 1) return 'Updated 1 min ago';
-    if (diffMins < 60) return `Updated ${diffMins} min ago`;
-    const diffHours = Math.floor(diffMins / 60);
-    return `Updated ${diffHours} hr ago`;
-  }, [nowMs, lastSync]);
 
-  // Stores available in active deals
+  // Stores available in active deals (Steam first, Epic second, GOG third, then descending order of games)
   const primeNotice = dealsStore.getPrimeNotice();
   const availableStores = useMemo(() => {
-    return STORE_OPTIONS.filter((s) => {
+    const list = STORE_OPTIONS.filter((s) => {
       if (s.id === 'all') return false;
       if (s.id === 'prime') return !!primeNotice;
       return activeDeals.some((d) => dealMatchesStore(d, s.id));
     });
-  }, [activeDeals, primeNotice]);
+
+    const priorityOrder = ['steam', 'epic', 'gog'];
+
+    return list.sort((a, b) => {
+      const aIdx = priorityOrder.indexOf(a.id);
+      const bIdx = priorityOrder.indexOf(b.id);
+
+      // 1. Steam first (#1), Epic second (#2), GOG third (#3)
+      if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+      if (aIdx !== -1) return -1;
+      if (bIdx !== -1) return 1;
+
+      // 2. Descending order of games count
+      const aCount = filterCounts.stores[a.id] ?? 0;
+      const bCount = filterCounts.stores[b.id] ?? 0;
+      if (bCount !== aCount) return bCount - aCount;
+
+      // 3. Alphabetical tie-breaker
+      return a.label.localeCompare(b.label);
+    });
+  }, [activeDeals, primeNotice, filterCounts]);
 
   const showPrimeCardInFeed = useMemo(() => {
     if (!primeNotice) return false;
@@ -1105,16 +1218,19 @@ function FeedScreen({
     }
   }, [headerCountText, reduceMotion, countFadeAnim]);
 
-  // Prefetch images for visible items ahead of time (Req 3)
+  // Prefetch images for visible items ahead of time (debounced so typing search never fires per keystroke)
   useEffect(() => {
     if (!isActive || !filteredDeals || filteredDeals.length === 0) return;
-    const topVisible = filteredDeals.slice(0, 10);
-    topVisible.forEach((deal) => {
-      const uri = deal.resolvedPoster || deal.resolvedImage || deal.image;
-      if (uri && typeof uri === 'string' && uri.startsWith('http')) {
-        ExpoImage.prefetch(uri).catch(() => {});
-      }
-    });
+    const timer = setTimeout(() => {
+      const topVisible = filteredDeals.slice(0, 10);
+      topVisible.forEach((deal) => {
+        const uri = deal.resolvedPoster || deal.resolvedImage || deal.image;
+        if (uri && typeof uri === 'string' && uri.startsWith('http')) {
+          ExpoImage.prefetch(uri).catch(() => { });
+        }
+      });
+    }, 220);
+    return () => clearTimeout(timer);
   }, [isActive, filteredDeals]);
 
   // ─── Build Row Items Array & Precomputed Layouts (Prompt 4 Items 1, 2) ──────
@@ -1280,6 +1396,7 @@ function FeedScreen({
   }, [setKeyboardOpenState]);
 
   const [pullDistance, setPullDistance] = useState(0);
+  const pullDistanceRef = useRef(0);
   const flashListRef = useRef<any>(null);
   const hasTriggeredHapticRef = useRef(false);
   const touchStartY = useRef(0);
@@ -1303,12 +1420,14 @@ function FeedScreen({
     if (scrollTop <= 2 && deltaY > 0) {
       isPullingRef.current = true;
       const damped = Math.min(90, deltaY * 0.45);
+      pullDistanceRef.current = damped;
       setPullDistance(damped);
       if (damped >= 60 && !hasTriggeredHapticRef.current) {
         hasTriggeredHapticRef.current = true;
         hapticFeedback.light();
       }
     } else if (isPullingRef.current && deltaY <= 0) {
+      pullDistanceRef.current = 0;
       setPullDistance(0);
       isPullingRef.current = false;
     }
@@ -1317,29 +1436,36 @@ function FeedScreen({
   const handleTouchEnd = useCallback(() => {
     if (Platform.OS !== 'web') return;
     if (isPullingRef.current) {
-      if (pullDistance >= 55) {
+      if (pullDistanceRef.current >= 55) {
         hapticFeedback.light();
         handleSync(true);
       }
+      pullDistanceRef.current = 0;
       setPullDistance(0);
       isPullingRef.current = false;
       hasTriggeredHapticRef.current = false;
     }
-  }, [pullDistance, handleSync]);
+  }, [handleSync]);
 
   const handleScroll = useCallback(
     (e: any) => {
       const y = e?.nativeEvent?.contentOffset?.y ?? 0;
-      if (y < 0) {
-        const dist = Math.abs(y);
-        setPullDistance(dist);
-        if (dist >= 65 && !hasTriggeredHapticRef.current) {
-          hasTriggeredHapticRef.current = true;
-          hapticFeedback.light();
+      if (Platform.OS === 'web') {
+        if (y < 0) {
+          const dist = Math.abs(y);
+          pullDistanceRef.current = dist;
+          setPullDistance(dist);
+          if (dist >= 65 && !hasTriggeredHapticRef.current) {
+            hasTriggeredHapticRef.current = true;
+            hapticFeedback.light();
+          }
+        } else {
+          if (pullDistanceRef.current !== 0 && !isPullingRef.current) {
+            pullDistanceRef.current = 0;
+            setPullDistance(0);
+          }
+          hasTriggeredHapticRef.current = false;
         }
-      } else {
-        if (pullDistance !== 0 && !isPullingRef.current) setPullDistance(0);
-        hasTriggeredHapticRef.current = false;
       }
 
       const diff = y - lastScrollY.current;
@@ -1371,7 +1497,7 @@ function FeedScreen({
       }
       lastScrollY.current = y;
     },
-    [barTranslateY, pullDistance]
+    [barTranslateY]
   );
 
   // ─── Prefetch Next 6 Rows of Images (Prompt 4 Item 5) ───────────────────────
@@ -1387,7 +1513,7 @@ function FeedScreen({
           if (card) {
             const url = card.resolvedImage || card.image || card.resolvedPoster;
             if (url && typeof url === 'string' && url.startsWith('http')) {
-              ExpoImage.prefetch(url).catch(() => {});
+              ExpoImage.prefetch(url).catch(() => { });
             }
           }
         }
@@ -1501,10 +1627,6 @@ function FeedScreen({
     400
   );
 
-  if (showSkeleton) {
-    return <FeedSkeleton />;
-  }
-
   const handleContainerLayout = useCallback((e: any) => {
     const w = e?.nativeEvent?.layout?.width;
     if (w && w > 50 && Math.abs(w - containerW) > 2) {
@@ -1512,13 +1634,36 @@ function FeedScreen({
     }
   }, [containerW]);
 
+  const renderShelfItem = useCallback(
+    ({ item, index }: { item: FeedRowItem; index: number }) => (
+      <MemoizedShelfRow
+        item={item}
+        rowIndex={index}
+        cardW={cardW}
+        cardH={cardH}
+        artH={artH}
+        infoH={infoH}
+        onDealSelect={onDealSelect}
+        reduceMotion={reduceMotion}
+        isNewMap={newDealIdsState}
+        claimedMap={claimedMap}
+        isInitialEntrance={entranceTrigger}
+      />
+    ),
+    [cardW, cardH, artH, infoH, onDealSelect, reduceMotion, newDealIdsState, claimedMap, entranceTrigger]
+  );
+
+  if (showSkeleton) {
+    return <FeedSkeleton />;
+  }
+
   return (
     <Animated.View
       style={[styles.container, { opacity: contentFadeAnim }]}
       onLayout={handleContainerLayout}
     >
       {/* Laser sync hairline */}
-      <AnimatedSyncHairline active={syncState === 'syncing' || refreshing} />
+      <AnimatedSyncHairline active={isActive && (syncState === 'syncing' || refreshing)} />
 
       {/* Main Shelf FlashList (ONE recycled list of ROW items) */}
       <Animated.View style={{ flex: 1, opacity: listFadeAnim }}>
@@ -1534,7 +1679,7 @@ function FeedScreen({
           onTouchEnd={handleTouchEnd}
           // 100ms throttle: the bar hide/show only needs direction, not pixel-accurate
           // position per frame. Reduces JS bridge crossings from ~60/s to ~10/s.
-          scrollEventThrottle={16}
+          scrollEventThrottle={Platform.OS === 'android' ? 32 : 16}
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={{ itemVisiblePercentThreshold: 10 }}
           keyboardShouldPersistTaps="handled"
@@ -1556,6 +1701,7 @@ function FeedScreen({
                 pullDistance={pullDistance}
                 isSyncing={refreshing}
                 isSyncedJustNow={syncState === 'synced_just_now'}
+                isActive={isActive}
               />
 
               {/* Native Update Banner (Only triggers when a newer native binary build e.g. >= 1.3.0 is out, never on OTA) */}
@@ -1594,6 +1740,40 @@ function FeedScreen({
                 </View>
               )}
 
+              {/* Deal Alerts Opt-in Banner */}
+              {!hasNotifPermission && !isNotifBannerDismissed && (
+                <View style={styles.notifBanner}>
+                  <View style={styles.notifBannerLeft}>
+                    <View style={styles.notifIconCircle}>
+                      <Ionicons name="notifications-outline" size={15} color="#EDEDEB" />
+                    </View>
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={styles.notifBannerTitle}>Free Game Alerts</Text>
+                      <Text style={styles.notifBannerSub}>Instant notifications when 100% free games drop.</Text>
+                    </View>
+                  </View>
+                  <View style={styles.notifBannerActions}>
+                    <Pressable
+                      onPress={handleEnableNotifications}
+                      style={styles.notifEnableBtn}
+                      accessibilityRole="button"
+                      accessibilityLabel="Enable deal alerts"
+                    >
+                      <Text style={styles.notifEnableBtnText}>Enable</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={handleDismissNotifBanner}
+                      style={styles.notifDismissBtn}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Dismiss deal alerts"
+                    >
+                      <Ionicons name="close" size={16} color="#86868B" />
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+
               {/* Row 1: "Feed" serif 32px left and "Filter · N" mono text button right */}
               <View style={styles.headerRow1}>
                 <Text style={styles.headerFeedTitle}>Feed</Text>
@@ -1616,7 +1796,7 @@ function FeedScreen({
               </View>
 
               <View style={styles.headerSubRow}>
-                <Text style={styles.headerUpdatedText}>{updatedText}</Text>
+                <SyncUpdatedText style={styles.headerUpdatedText} />
               </View>
 
               {isOffline && (
@@ -1710,21 +1890,7 @@ function FeedScreen({
               </View>
             </View>
           }
-          renderItem={({ item, index }) => (
-            <MemoizedShelfRow
-              item={item}
-              rowIndex={index}
-              cardW={cardW}
-              cardH={cardH}
-              artH={artH}
-              infoH={infoH}
-              onDealSelect={onDealSelect}
-              reduceMotion={reduceMotion}
-              isNewMap={newDealIdsState}
-              claimedMap={claimedMap}
-              isInitialEntrance={entranceTrigger}
-            />
-          )}
+          renderItem={renderShelfItem}
           ListEmptyComponent={
             rowData.length > 0 ? null : (
               <View style={styles.emptyContainer}>
@@ -1945,17 +2111,6 @@ function FeedScreen({
                           {isSelected && (
                             <Text style={styles.storeRuledCount}>{count}</Text>
                           )}
-                          {/* Square checkbox (1px border, white check when selected) */}
-                          <View
-                            style={[
-                              styles.squareCheckbox,
-                              isSelected && styles.squareCheckboxSelected,
-                            ]}
-                          >
-                            {isSelected && (
-                              <Ionicons name="checkmark" size={13} color="#EDEDEB" />
-                            )}
-                          </View>
                         </View>
                       </Pressable>
                     );
@@ -2157,7 +2312,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#86868B',
     letterSpacing: 0.2,
-    
+
   },
   headerFilterBtnTextActive: {
     color: '#EDEDEB',
@@ -2173,7 +2328,7 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     color: '#86868B',
     letterSpacing: 0.2,
-    
+
   },
   headerSortBtn: {
     paddingVertical: 4,
@@ -2207,7 +2362,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#86868B',
     letterSpacing: 0.2,
-    
+
     fontWeight: '700',
   },
   dividerRule: {
@@ -2229,6 +2384,35 @@ const styles = StyleSheet.create({
     backgroundColor: '#111317',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  quickClaimBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(12, 12, 15, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 10,
+    ...Platform.select({
+      web: {
+        backdropFilter: 'blur(8px)',
+        WebkitBackdropFilter: 'blur(8px)',
+        cursor: 'pointer',
+      } as any,
+    }),
+  },
+  quickClaimBtnPressed: {
+    transform: [{ scale: 0.92 }],
+    backgroundColor: 'rgba(9, 9, 11, 0.95)',
+  },
+  quickClaimBtnClaimed: {
+    opacity: 0.65,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   gatedArtSurface: {
     ...(StyleSheet.absoluteFill as any),
@@ -2317,7 +2501,7 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: '#8E8E93',
     letterSpacing: 0.6,
-    
+
     flexShrink: 1,
   },
   cardRatingBright: {
@@ -2439,7 +2623,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#EDEDEB',
     letterSpacing: 0.2,
-    
+
   },
 
   // ─── Small Sort Popover Modal ───────────────────────────────────────────────
@@ -2543,7 +2727,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#86868B',
     letterSpacing: 0.2,
-    
+
   },
   sheetCloseBtn: {
     padding: 4,
@@ -2566,7 +2750,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#86868B',
     letterSpacing: 0.2,
-    
+
     marginBottom: 10,
   },
   segmentRow: {
@@ -2645,6 +2829,56 @@ const styles = StyleSheet.create({
   },
   squareCheckboxSelected: {
     borderColor: '#EDEDEB',
+  },
+  sheetToggleRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    backgroundColor: '#161618',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#242426',
+    marginTop: 4,
+  },
+  sheetToggleRowActive: {
+    borderColor: 'rgba(255, 69, 58, 0.4)',
+    backgroundColor: 'rgba(255, 69, 58, 0.08)',
+  },
+  sheetToggleLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  sheetToggleText: {
+    fontFamily: FONTS.medium,
+    fontSize: 14,
+    color: '#8E8E93',
+  },
+  sheetToggleTextActive: {
+    color: '#EDEDEB',
+    fontFamily: FONTS.semiBold,
+  },
+  switchTrack: {
+    width: 38,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#2C2C2E',
+    padding: 2,
+    justifyContent: 'center',
+  },
+  switchTrackActive: {
+    backgroundColor: '#FF453A',
+  },
+  switchThumb: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#8E8E93',
+  },
+  switchThumbActive: {
+    backgroundColor: '#FFFFFF',
+    transform: [{ translateX: 16 }],
   },
   sheetBottomBar: {
     paddingHorizontal: 20,
@@ -2743,6 +2977,63 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.regular,
     fontSize: 12,
     color: '#8E8E93',
+  },
+  notifBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 14,
+  },
+  notifBannerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+  },
+  notifIconCircle: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+  },
+  notifBannerTitle: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13,
+    color: '#EDEDEB',
+    letterSpacing: -0.1,
+  },
+  notifBannerSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 11,
+    color: '#86868B',
+    marginTop: 1,
+  },
+  notifBannerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  notifEnableBtn: {
+    backgroundColor: '#EDEDEB',
+    paddingVertical: 6,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+  },
+  notifEnableBtnText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12,
+    color: '#0A0A0C',
+  },
+  notifDismissBtn: {
+    padding: 6,
   },
 });
 

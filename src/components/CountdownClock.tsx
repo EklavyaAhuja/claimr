@@ -10,7 +10,7 @@ interface CountdownClockProps {
   alignCenter?: boolean;
 }
 
-export default function CountdownClock({
+function CountdownClock({
   endDate,
   startDate,
   size = 'md',
@@ -67,48 +67,48 @@ export default function CountdownClock({
 
       <View style={[styles.grid, { gap: gridGap }, shouldCenter && { justifyContent: 'center' }]}>
         {showDays && (
-          <View style={[styles.col, { gap: colGap }]}>
+          <View style={[styles.col, { gap: colGap }, isDetail && { width: 50, justifyContent: 'center' }]}>
             <Text
               style={[
                 styles.num,
                 { fontSize: numFontSize, lineHeight: numLineHeight, color: numeralColor, fontFamily: numFontFamily },
-                isDetail && { minWidth: 33 },
+                isDetail && { width: 34, textAlign: 'right' },
               ]}
             >
               {d}
             </Text>
-            <Text style={[styles.unit, { fontSize: unitFontSize }]}>d</Text>
+            <Text style={[styles.unit, { fontSize: unitFontSize }, isDetail && { width: 12, textAlign: 'left' }]}>d</Text>
           </View>
         )}
 
-        <View style={[styles.col, { gap: colGap }]}>
+        <View style={[styles.col, { gap: colGap }, isDetail && { width: 50, justifyContent: 'center' }]}>
           <Text
             style={[
               styles.num,
               { fontSize: numFontSize, lineHeight: numLineHeight, color: numeralColor, fontFamily: numFontFamily },
-              isDetail && { minWidth: 33 },
+              isDetail && { width: 34, textAlign: 'right' },
             ]}
           >
             {h}
           </Text>
-          <Text style={[styles.unit, { fontSize: unitFontSize }]}>h</Text>
+          <Text style={[styles.unit, { fontSize: unitFontSize }, isDetail && { width: 12, textAlign: 'left' }]}>h</Text>
         </View>
 
-        <View style={[styles.col, { gap: colGap }]}>
+        <View style={[styles.col, { gap: colGap }, isDetail && { width: 50, justifyContent: 'center' }]}>
           <Text
             style={[
               styles.num,
               { fontSize: numFontSize, lineHeight: numLineHeight, color: numeralColor, fontFamily: numFontFamily },
-              isDetail && { minWidth: 33 },
+              isDetail && { width: 34, textAlign: 'right' },
             ]}
           >
             {m}
           </Text>
-          <Text style={[styles.unit, { fontSize: unitFontSize }]}>m</Text>
+          <Text style={[styles.unit, { fontSize: unitFontSize }, isDetail && { width: 12, textAlign: 'left' }]}>m</Text>
         </View>
 
         {showSeconds && (
-          <View style={[styles.col, { gap: colGap }]}>
+          <View style={[styles.col, { gap: colGap }, isDetail && { width: 50, justifyContent: 'center' }]}>
             <Text
               style={[
                 styles.num,
@@ -118,12 +118,12 @@ export default function CountdownClock({
                   color: numeralColor,
                   fontFamily: numFontFamily,
                 },
-                isDetail && { minWidth: 33 },
+                isDetail && { width: 34, textAlign: 'right' },
               ]}
             >
               {s}
             </Text>
-            <Text style={[styles.unit, { fontSize: unitFontSize }]}>s</Text>
+            <Text style={[styles.unit, { fontSize: unitFontSize }, isDetail && { width: 12, textAlign: 'left' }]}>s</Text>
           </View>
         )}
       </View>
@@ -153,6 +153,8 @@ export default function CountdownClock({
     </View>
   );
 }
+
+export default React.memo(CountdownClock);
 
 const styles = StyleSheet.create({
   container: {

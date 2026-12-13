@@ -1,28 +1,38 @@
-import { resolveEpicMobileUrls } from '../services/EpicMobileHelper';
+import { resolveEpicMobileUrls, isEpicMobileDeal } from '../services/EpicMobileHelper';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Deal } from '../models/Deal';
 import { dealsStore } from '../services/dealsStore';
+import { BACKEND_URL } from '../config/backend';
 import {
   isDealExpired,
   getTimeLeft,
   calculateVaultValue,
   parseDateToMs,
   cleanDisplayTitle,
+  formatDisplayDate,
+  isItchDeal,
+  cleanReviewScoreLabel,
 } from '../utils/dealUtils';
 import {
   requestNotificationPermissions,
   sendWebNotification,
   registerWebPushSubscription,
+  syncWebPushPreferences,
   startWebDealPoller,
 } from '../services/notificationService';
 import { saveAppSettings } from '../services/storageService';
 import { searchSteamAppId, enrichSteamDeal, fetchSteamSpyPlaytime, extractSteamAppId, fetchExactStoreReleaseDate } from '../services/SteamGamesEnricher';
 import { extractEpicSlug, fetchEpicProductContent } from '../services/EpicGamesEnricher';
 import { PRIME_GAMING_CONFIG } from '../config/primeGaming';
+import { DISCORD_INVITE_URL } from '../config/community';
 import { updateCheckerService, UpdateInfo, getCurrentNativeVersion } from '../services/updateCheckerService';
+import { keyDropEnrichmentService, KeyDropInfo } from '../services/KeyDropEnrichmentService';
+import { fetchUpcomingFreeGames, UpcomingGameInfo } from '../services/EpicPromotionsService';
 import { WEB_CSS } from '../web/tokens';
 import { HOME_SECTIONS } from '../web/homeSections';
 import ClaimrLandingPage from './ClaimrLandingPage';
+import { PlaceholdersAndVanishInput } from './PlaceholdersAndVanishInput';
+import StoreIcon from './StoreIcon';
 import { sendDailyPing } from '../services/usageAnalytics';
 
 // Silence harmless Reanimated web layout easing warnings in browser devtools
@@ -36,75 +46,120 @@ if (typeof window !== 'undefined') {
   };
 }
 
-// Store Brand SVG Logos (clean vector paths)
-const STORE_SVG_PATHS: Record<string, { path: string; viewBox?: string }> = {
-  steam: {
-    path: "M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 11.999-5.373 11.999-12S18.605 0 11.979 0zM7.54 18.21l-1.473-.61c.262.543.714.999 1.314 1.25 1.297.539 2.793-.076 3.332-1.375.263-.63.264-1.319.005-1.949s-.75-1.121-1.377-1.383c-.624-.26-1.29-.249-1.878-.03l1.523.63c.956.4 1.409 1.5 1.009 2.455-.397.957-1.497 1.41-2.454 1.012H7.54zm11.415-9.303c0-1.662-1.353-3.015-3.015-3.015-1.665 0-3.015 1.353-3.015 3.015 0 1.665 1.35 3.015 3.015 3.015 1.663 0 3.015-1.35 3.015-3.015zm-5.273-.005c0-1.252 1.013-2.266 2.265-2.266 1.249 0 2.266 1.014 2.266 2.266 0 1.251-1.017 2.265-2.266 2.265-1.253 0-2.265-1.014-2.265-2.265z"
-  },
-  epic: {
-    path: "M3.537 0C2.165 0 1.66.506 1.66 1.879V18.44a4.262 4.262 0 00.02.433c.031.3.037.59.316.92.027.033.311.245.311.245.153.075.258.13.43.2l8.335 3.491c.433.199.614.276.928.27h.002c.314.006.495-.071.928-.27l8.335-3.492c.172-.07.277-.124.43-.2 0 0 .284-.211.311-.243.28-.33.285-.621.316-.92a4.261 4.261 0 00.02-.434V1.879c0-1.373-.506-1.88-1.878-1.88zm13.366 3.11h.68c1.138 0 1.688.553 1.688 1.696v1.88h-1.374v-1.8c0-.369-.17-.54-.523-.54h-.235c-.367 0-.537.17-.537.539v5.81c0 .369.17.54.537.54h.262c.353 0 .523-.171.523-.54V8.619h1.373v2.143c0 1.144-.562 1.71-1.7 1.71h-.694c-1.138 0-1.7-.566-1.7-1.71V4.82c0-1.144.562-1.709 1.7-1.709zm-12.186.08h3.114v1.274H6.117v2.603h1.648v1.275H6.117v2.774h1.74v1.275h-3.14zm3.816 0h2.198c1.138 0 1.7.564 1.7 1.708v2.445c0 1.144-.562 1.71-1.7 1.71h-.799v3.338h-1.4zm4.53 0h1.4v9.201h-1.4zm-3.13 1.235v3.392h.575c.354 0 .523-.171.523-.54V4.965c0-.368-.17-.54-.523-.54zm-3.74 10.147a1.708 1.708 0 01.591.108 1.745 1.745 0 01.49.299l-.452.546a1.247 1.247 0 00-.308-.195.91.91 0 00-.363-.068.658.658 0 00-.28.06.703.703 0 00-.224.163.783.783 0 00-.151.243.799.799 0 00-.056.299v.008a.852.852 0 00.056.31.7.7 0 00.157.245.736.736 0 00.238.16.774.774 0 00.303.058.79.79 0 00.445-.116v-.339h-.548v-.565H7.37v1.255a2.019 2.019 0 01-.524.307 1.789 1.789 0 01-.683.123 1.642 1.642 0 01-.602-.107 1.46 1.46 0 01-.478-.3 1.371 1.371 0 01-.318-.455 1.438 1.438 0 01-.115-.58v-.008a1.426 1.426 0 01.113-.57 1.449 1.449 0 01.312-.46 1.418 1.418 0 01.474-.309 1.58 1.58 0 01.598-.111 1.708 1.708 0 01.045 0zm11.963.008a2.006 2.006 0 01.612.094 1.61 1.61 0 01.507.277l-.386.546a1.562 1.562 0 00-.39-.205 1.178 1.178 0 00-.388-.07.347.347 0 00-.208.052.154.154 0 00-.07.127v.008a.158.158 0 00.022.084.198.198 0 00.076.066.831.831 0 00.147.06c.062.02.14.04.236.061a3.389 3.389 0 01.43.122 1.292 1.292 0 01.328.17.678.678 0 01.207.24.739.739 0 01.071.337v.008a.865.865 0 01-.081.382.82.82 0 01-.229.285 1.032 1.032 0 01-.353.18 1.606 1.606 0 01-.46.061 2.16 2.16 0 01-.71-.116 1.718 1.718 0 01-.593-.346l.43-.514c.277.223.578.335.9.335a.457.457 0 00.236-.05.157.157 0 00.082-.142v-.008a.15.15 0 00-.02-.077.204.204 0 00-.073-.066.753.753 0 00-.143-.062 2.45 2.45 0 00-.233-.062 5.036 5.036 0 01-.413-.113 1.26 1.26 0 01-.331-.16.72.72 0 01-.222-.243.73.73 0 01-.082-.36v-.008a.863.863 0 01.074-.359.794.794 0 01.214-.283 1.007 1.007 0 01.34-.185 1.423 1.423 0 01.448-.066 2.006 2.006 0 01.025 0zm-9.358.025h.742l1.183 2.81h-.825l-.203-.499H8.623l-.198.498h-.81zm2.197.02h.814l.663 1.08.663-1.08h.814v2.79h-.766v-1.602l-.711 1.091h-.016l-.707-1.083v1.593h-.754zm3.469 0h2.235v.658h-1.473v.422h1.334v.61h-1.334v.442h1.493v.658h-2.255zm-5.3.897l-.315.793h.624zm-1.145 5.19h8.014l-4.09 1.348z"
-  },
-  gog: {
-    path: "M7.15 15.24H4.36a.4.4 0 0 0-.4.4v2c0 .21.18.4.4.4h2.8v1.32h-3.5c-.56 0-1.02-.46-1.02-1.03v-3.39c0-.56.46-1.02 1.03-1.02h3.48v1.32zM8.16 11.54c0 .58-.47 1.05-1.05 1.05H2.63v-1.35h3.78a.4.4 0 0 0 .4-.4V6.39a.4.4 0 0 0-.4-.4H4.39a.4.4 0 0 0-.41.4v2.02c0 .23.18.4.4.4H6v1.35H3.68c-.58 0-1.05-.46-1.05-1.04V5.68c0-.57.47-1.04 1.05-1.04H7.1c.58 0 1.05.47 1.05 1.04v5.86zM21.36 19.36h-1.32v-4.12h-.93a.4.4 0 0 0-.4.4v3.72h-1.33v-4.12h-.93a.4.4 0 0 0-.4.4v3.72h-1.33v-4.42c0-.56.46-1.02 1.03-1.02h5.61v5.44zM21.37 11.54c0 .58-.47 1.05-1.05 1.05h-4.48v-1.35h3.78a.4.4 0 0 0 .4-.4V6.39a.4.4 0 0 0-.4-.4h-2.03a.4.4 0 0 0-.4.4v2.02c0 .23.18.4.4.4h1.62v1.35H16.9c-.58 0-1.05-.46-1.05-1.04V5.68c0-.57.47-1.04 1.05-1.04h3.43c.58 0 1.05.47 1.05 1.04v5.86zM13.72 4.64h-3.44c-.58 0-1.04.47-1.04 1.04v3.44c0 .58.46 1.04 1.04 1.04h3.44c.57 0 1.04-.46 1.04-1.04V5.68c0-.57-.47-1.04-1.04-1.04m-.3 1.75v2.02a.4.4 0 0 1-.4.4h-2.03a.4.4 0 0 1-.4-.4V6.4c0-.22.17-.4.4-.4H13c.23 0 .4.18.4.4zM12.63 13.92H9.24c-.57 0-1.03.46-1.03 1.02v3.39c0 .57.46 1.03 1.03 1.03h3.39c.57 0 1.03-.46 1.03-1.03v-3.39c0-.56-.46-1.02-1.03-1.02m-.3 1.72v2a.4.4 0 0 1-.4.4v-.01H9.94a.4.4 0 0 1-.4-.4v-1.99c0-.22.18-.4.4-.4h2c.22 0 .4.18.4.4zM23.49 1.1a1.74 1.74 0 0 0-1.24-.52H1.75A1.74 1.74 0 0 0 0 2.33v19.34a1.74 1.74 0 0 0 1.75 1.75h20.5A1.74 1.74 0 0 0 24 21.67V2.33c0-.48-.2-.92-.51-1.24m0 20.58a1.23 1.23 0 0 1-1.24 1.24H1.75A1.23 1.23 0 0 1 .5 21.67V2.33a1.23 1.23 0 0 1 1.24-1.24h20.5a1.24 1.24 0 0 1 1.24 1.24v19.34z"
-  },
-  itch: {
-    path: "M3.13 1.338C2.08 1.96.02 4.328 0 4.95v1.03c0 1.303 1.22 2.45 2.325 2.45 1.33 0 2.436-1.102 2.436-2.41 0 1.308 1.07 2.41 2.4 2.41 1.328 0 2.362-1.102 2.362-2.41 0 1.308 1.137 2.41 2.466 2.41h.024c1.33 0 2.466-1.102 2.466-2.41 0 1.308 1.034 2.41 2.363 2.41 1.33 0 2.4-1.102 2.4-2.41 0 1.308 1.106 2.41 2.435 2.41C22.78 8.43 24 7.282 24 5.98V4.95c-.02-.62-2.082-2.99-3.13-3.612-3.253-.114-5.508-.134-8.87-.133-3.362 0-7.945.053-8.87.133zm6.376 6.477a2.74 2.74 0 0 1-.468.602c-.5.49-1.19.795-1.947.795a2.786 2.786 0 0 1-1.95-.795c-.182-.178-.32-.37-.446-.59-.127.222-.303.412-.486.59a2.788 2.788 0 0 1-1.95.795c-.092 0-.187-.025-.264-.052-.107 1.113-.152 2.176-.168 2.95v.005l-.006 1.167c.02 2.334-.23 7.564 1.03 8.85 1.952.454 5.545.662 9.15.663 3.605 0 7.198-.21 9.15-.664 1.26-1.284 1.01-6.514 1.03-8.848l-.006-1.167v-.004c-.016-.775-.06-1.838-.168-2.95-.077.026-.172.052-.263.052a2.788 2.788 0 0 1-1.95-.795c-.184-.178-.36-.368-.486-.59-.127.22-.265.412-.447.59a2.786 2.786 0 0 1-1.95.794c-.76 0-1.446-.303-1.948-.793a2.74 2.74 0 0 1-.468-.602 2.738 2.738 0 0 1-.463.602 2.787 2.787 0 0 1-1.95.794h-.16a2.787 2.787 0 0 1-1.95-.793 2.738 2.738 0 0 1-.464-.602zm-2.004 2.59v.002c.795.002 1.5 0 2.373.953.687-.072 1.406-.108 2.125-.107.72 0 1.438.035 2.125.107.873-.953 1.578-.95 2.372-.953.376 0 1.876 0 2.92 2.934l1.123 4.028c.832 2.995-.266 3.068-1.636 3.07-2.03-.075-3.156-1.55-3.156-3.025-1.124.184-2.436.276-3.748.277-1.312 0-2.624-.093-3.748-.277 0 1.475-1.125 2.95-3.156 3.026-1.37-.004-2.468-.077-1.636-3.072l1.122-4.027c1.045-2.934 2.545-2.934 2.92-2.934zM12 12.714c-.002.002-2.14 1.964-2.523 2.662l1.4-.056v1.22c0 .056.56.033 1.123.007.562.026 1.124.05 1.124-.008v-1.22l1.4.055C14.138 14.677 12 12.713 12 12.713z"
-  },
-  playstation: {
-    path: "M8.984 2.596v17.547l3.915 1.261V6.688c0-.69.304-1.151.794-.991.636.18.76.814.76 1.505v5.875c2.441 1.193 4.362-.002 4.362-3.152 0-3.237-1.126-4.675-4.438-5.827-1.307-.448-3.728-1.186-5.39-1.502zm4.656 16.241l6.296-2.275c.715-.258.826-.625.246-.818-.586-.192-1.637-.139-2.357.123l-4.205 1.5V14.98l.24-.085s1.201-.42 2.913-.615c1.696-.18 3.785.03 5.437.661 1.848.601 2.04 1.472 1.576 2.072-.465.6-1.622 1.036-1.622 1.036l-8.544 3.107V18.86zM1.807 18.6c-1.9-.545-2.214-1.668-1.352-2.32.801-.586 2.16-1.052 2.16-1.052l5.615-2.013v2.313L4.205 17c-.705.271-.825.632-.239.826.586.195 1.637.15 2.343-.12L8.247 17v2.074c-.12.03-.256.044-.39.073-1.939.331-3.996.196-6.038-.479z"
-  },
-  xbox: {
-    path: "M7.202 15.967a8 8 0 0 1-3.552-1.26c-.898-.585-1.101-.826-1.101-1.306 0-.965 1.062-2.656 2.879-4.583C6.459 7.723 7.897 6.44 8.052 6.475c.302.068 2.718 2.423 3.622 3.531 1.43 1.753 2.088 3.189 1.754 3.829-.254.486-1.83 1.437-2.987 1.802-.954.301-2.207.429-3.239.33m-5.866-3.57C.589 11.253.212 10.127.03 8.497c-.06-.539-.038-.846.137-1.95.218-1.377 1.002-2.97 1.945-3.95.401-.417.437-.427.926-.263.595.2 1.23.638 2.213 1.528l.574.519-.313.385C4.056 6.553 2.52 9.086 1.94 10.653c-.315.852-.442 1.707-.306 2.063.091.24.007.15-.3-.319Zm13.101.195c.074-.36-.019-1.02-.238-1.687-.473-1.443-2.055-4.128-3.508-5.953l-.457-.575.494-.454c.646-.593 1.095-.948 1.58-1.25.381-.237.927-.448 1.161-.448.145 0 .654.528 1.065 1.104a8.4 8.4 0 0 1 1.343 3.102c.153.728.166 2.286.024 3.012a9.5 9.5 0 0 1-.6 1.893c-.179.393-.624 1.156-.82 1.404-.1.128-.1.127-.043-.148ZM7.335 1.952c-.67-.34-1.704-.705-2.276-.803a4 4 0 0 0-.759-.043c-.471.024-.45 0 .306-.358A7.8 7.8 0 0 1 6.47.128c.8-.169 2.306-.17 3.094-.005.85.18 1.853.552 2.418.9l.168.103-.385-.02c-.766-.038-1.88.27-3.078.853-.361.176-.676.316-.699.312a12 12 0 0 1-.654-.319Z",
-    viewBox: "0 0 16 16"
-  },
-  ubisoft: {
-    path: "M23.561 11.988C23.301-.304 6.954-4.89.656 6.634c.282.206.661.477.943.672a11.747 11.747 0 00-.976 3.067 11.885 11.885 0 00-.184 2.071C.439 18.818 5.621 24 12.005 24c6.385 0 11.556-5.17 11.556-11.556v-.455zm-20.27 2.06c-.152 1.246-.054 1.636-.054 1.788l-.282.098c-.108-.206-.37-.932-.488-1.908C2.163 10.308 4.7 6.96 8.57 6.33c3.544-.52 6.937 1.68 7.728 4.758l-.282.098c-.087-.087-.228-.336-.77-.878-4.281-4.281-11.002-2.32-11.956 3.74zm11.002 2.081a3.145 3.145 0 01-2.59 1.355 3.15 3.15 0 01-3.155-3.155 3.159 3.159 0 012.927-3.144c1.018-.043 1.972.51 2.416 1.398a2.58 2.58 0 01-.455 2.95c.293.205.575.4.856.595zm6.58.12c-1.669 3.782-5.106 5.766-8.77 5.712-7.034-.347-9.083-8.466-4.38-11.393l.207.206c-.076.108-.358.325-.791 1.182-.51 1.041-.672 2.081-.607 2.732.369 5.67 8.314 6.83 11.045 1.214C21.057 8.217 11.822.401 3.626 6.374l-.184-.184C5.599 2.808 9.816 1.3 13.837 2.309c6.147 1.55 9.453 7.956 7.035 13.94z"
-  },
-  alienware: {
-    path: "M20.382 9.4054c-.0649-.6486-.1297-1.3622-.2595-2.0108-.1297-.6487-.2594-1.2973-.5189-1.946-.1297-.3243-.2595-.6486-.3892-.908-.1297-.3244-.3243-.5838-.454-.9082-.1946-.2594-.3892-.5838-.5838-.8432-.1946-.2595-.454-.519-.7135-.7135-.454-.3892-.973-.7784-1.5568-1.1027-.5838-.3244-1.2324-.5838-1.881-.7135C13.3765.0649 12.7278 0 12.0143 0c-.7135 0-1.3621.0649-2.0108.2595C9.355.3892 8.7712.6486 8.1874.973c-.6487.3243-1.1676.7135-1.6865 1.1675-.2595.1946-.454.454-.7135.7136l-.5838.7783c-.1297.3244-.3243.5838-.454.9081l-.3892.973c-.1946.6487-.3892 1.2973-.519 1.946-.1297.6486-.1946 1.2973-.2594 2.0108-.0649.7135 0 1.2973 0 1.946 0 .6486.0648 1.2972.1946 2.0107l.1946.973c.0648.3243.1946.6486.3243.973.454 1.2324 1.1676 2.4 1.881 3.5027.3893.5838.7785 1.1027 1.1676 1.6216.3892.519.7784 1.1027 1.2325 1.5568.1946.2594.454.454.7135.7135.2594.1946.519.3892.8432.5837.2595.1946.5838.3244.9081.4541.1298.0649.3244.1297.4541.1297.1946 0 .3243.0649.519.0649.1945 0 .3242 0 .5188-.0649.1946 0 .3244-.0648.454-.1297.3244-.1297.6487-.2595.9082-.454.2595-.1946.5838-.3892.8432-.5838.2595-.1946.519-.454.7136-.7135.454-.519.8432-1.0379 1.2324-1.5568.3892-.519.7784-1.1027 1.1676-1.6216.7135-1.1027 1.427-2.2703 1.881-3.5027.1298-.3244.2595-.6487.3244-.973.0648-.3243.1946-.6486.1946-.973.1297-.6486.1945-1.2973.1945-2.0108 0-.6486 0-1.3621-.0648-2.0108zM4.8144 12.0649s3.6973.8432 6.0973 5.8378c-.0649 0-6.4216-.1297-6.0973-5.8378zm8.3676 5.8378c2.3351-4.9946 6.0973-5.8378 6.0973-5.8378.3243 5.708-6.0973 5.8378-6.0973 5.8378z"
-  },
-  prime: {
-    path: "M3.5 8.2l4.2 3.6L12 5.2l4.3 6.6 4.2-3.6-1.9 10H5.4z"
-  },
-  stove: {
-    path: "M12 2.8c.9 3.1-2.3 4.4-2.3 7.5a2.4 2.4 0 0 0 4.8 0c0-.9-.3-1.7-.8-2.5 2.3 1.4 4.1 3.8 4.1 6.9a5.9 5.9 0 0 1-11.8 0c0-4.7 4.4-6.5 6-11.9z"
-  },
-  link: {
-    path: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"
-  },
-  gamepad: {
-    path: "M6 6a4 4 0 0 0-4 4v4a4 4 0 0 0 4 4c1.5 0 2.5-1 3.5-2.5l1-1.5h3l1 1.5c1 1.5 2 2.5 3.5 2.5a4 4 0 0 0 4-4v-4a4 4 0 0 0-4-4H6zm1 4h2v1h1v2H9v1H7v-1H6v-2h1v-1zm10 1a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm-2 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm4 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm-2 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"
-  }
-};
+export const StoreLogo = ({ store, size = 14 }: { store?: string; size?: number }) => (
+  <StoreIcon store={store} size={size} color="currentColor" />
+);
 
-export const StoreLogo = ({ store, size = 14 }: { store?: string; size?: number }) => {
-  const s = (store || '').toLowerCase();
-  let key = 'gamepad';
-  if (s.includes('steam')) key = 'steam';
-  else if (s.includes('epic')) key = 'epic';
-  else if (s.includes('gog')) key = 'gog';
-  else if (/\bitch(?:\.io)?\b/i.test(s)) key = 'itch';
-  else if (s.includes('playstation') || s.includes('ps')) key = 'playstation';
-  else if (s.includes('xbox')) key = 'xbox';
-  else if (s.includes('ubisoft')) key = 'ubisoft';
-  else if (s.includes('alienware')) key = 'alienware';
-  else if (s.includes('prime') || s.includes('amazon')) key = 'prime';
-  else if (s.includes('stove')) key = 'stove';
-  else if (s.includes('other') || s.includes('link') || s.includes('.')) key = 'link';
+function useOneSecondTick(): number {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setTick((t) => t + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return tick;
+}
 
-  const item = STORE_SVG_PATHS[key] || STORE_SVG_PATHS.gamepad;
+const DesktopHeroCountdown: React.FC<{ endDate?: string | null }> = React.memo(({ endDate }) => {
+  useOneSecondTick();
+  if (!endDate) return null;
+  const endMs = parseDateToMs(endDate);
+  if (!endMs || isNaN(endMs)) return null;
+  const leftMs = endMs - Date.now();
+  const s = Math.max(0, Math.floor(leftMs / 1000));
+  const isUnder24Hours = leftMs > 0 && leftMs < 24 * 3600 * 1000;
+  const parts: Array<[number, string]> = [
+    [Math.floor(s / 86400), 'Days'],
+    [Math.floor((s % 86400) / 3600), 'Hours'],
+    [Math.floor((s % 3600) / 60), 'Minutes'],
+    [Math.floor(s % 60), 'Seconds'],
+  ];
   return (
-    <svg
-      viewBox={item.viewBox || "0 0 24 24"}
-      width={size}
-      height={size}
-      fill="currentColor"
-      style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0 }}
-      aria-hidden="true"
-    >
-      <path d={item.path} />
-    </svg>
+    <div style={{ margin: '14px 0 18px' }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 'clamp(14px, 2.2vw, 24px)' }}>
+        {parts.map(([val, label]) => (
+          <div key={label} style={{ display: 'flex', flexDirection: 'column' }}>
+            <b
+              style={{
+                fontSize: 'clamp(34px, 3.8vw, 48px)',
+                fontWeight: 800,
+                lineHeight: 1,
+                letterSpacing: '-0.03em',
+                fontVariantNumeric: 'tabular-nums',
+                color: isUnder24Hours ? 'var(--home-amber)' : 'var(--home-ink)',
+              }}
+            >
+              {String(val).padStart(2, '0')}
+            </b>
+            <span
+              style={{
+                fontSize: '11px',
+                fontWeight: 600,
+                textTransform: 'uppercase',
+                letterSpacing: '0.08em',
+                color: 'var(--home-dim)',
+                marginTop: '5px',
+              }}
+            >
+              {label}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
   );
+});
+
+const DesktopDetailCountdown: React.FC<{ endDate?: string | null; createdAt?: number; isHot: boolean }> = React.memo(({ endDate, createdAt, isHot }) => {
+  useOneSecondTick();
+  const now = Date.now();
+  const isUpcoming = Boolean(createdAt && createdAt > now);
+  const targetMs = isUpcoming ? createdAt! : (endDate ? parseDateToMs(endDate) : 0);
+  if (!targetMs) return null;
+  const s = Math.max(0, (targetMs - now) / 1000);
+  const parts: Array<[number, string]> = [
+    [Math.floor(s / 86400), 'Days'],
+    [Math.floor((s % 86400) / 3600), 'Hrs'],
+    [Math.floor((s % 3600) / 60), 'Min'],
+    [Math.floor(s % 60), 'Sec'],
+  ];
+  return (
+    <div className={isHot ? 'hot' : ''} style={{ margin: '14px 0 18px' }}>
+      {isUpcoming && (
+        <div style={{ fontSize: '11px', fontWeight: 700, letterSpacing: '0.08em', color: '#F59E0B', textTransform: 'uppercase', marginBottom: '8px' }}>
+          Promotion Starts In
+        </div>
+      )}
+      <div className="cd" style={{ gap: '24px' }}>
+        {parts.map(([val, label]) => (
+          <div key={label} style={{ minWidth: '60px', textAlign: 'center' }}>
+            <b
+              style={{
+                fontSize: '38px',
+                display: 'inline-block',
+                minWidth: '2ch',
+                textAlign: 'center',
+                fontVariantNumeric: 'tabular-nums',
+                fontFeatureSettings: '"tnum" 1',
+              }}
+            >
+              {String(val).padStart(2, '0')}
+            </b>
+            <span className="m" style={{ display: 'block', textAlign: 'center' }}>{label}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+});
+
+// Shared web store filter matcher (merges Epic Games & Epic Games Mobile under "Epic Games")
+const matchesWebStoreFilter = (d: Deal, storeKey: string): boolean => {
+  const plat = (d.platform || '').toLowerCase();
+  const sLower = storeKey.toLowerCase();
+  if (sLower === 'epic games') {
+    return plat.includes('epic');
+  }
+  return plat.includes(sLower);
 };
 
 // Type matching helper
@@ -125,7 +180,50 @@ const matchDealType = (d: Deal, typeKey: string): boolean => {
   return true;
 };
 
-// motion-anything: click-spark & celebratory loot-burst micro-interactions
+// Sentence-trimmed 2-line clean short description helper for hero
+const getHeroShortDescription = (deal: Deal | null): string | null => {
+  if (!deal) return null;
+  const raw = deal.aboutGame || deal.steamDescription || deal.fullDescription || deal.description || '';
+  if (!raw || typeof raw !== 'string') return null;
+
+  let text = raw
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_#`~]/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\r?\n|\r/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text || text.toLowerCase().includes('available for free claim on')) return null;
+
+  const sentences = text.match(/[^.!?]+[.!?]+/g);
+  if (sentences && sentences.length > 0) {
+    let combined = '';
+    for (const s of sentences) {
+      const next = (combined + s).trim();
+      if (next.length <= 220) {
+        combined = next + ' ';
+      } else {
+        if (!combined) combined = s.trim();
+        break;
+      }
+    }
+    const res = combined.trim();
+    if (res) return res;
+  }
+
+  if (text.length > 160) {
+    const lastSpace = text.lastIndexOf(' ', 160);
+    return (lastSpace > 40 ? text.slice(0, lastSpace) : text.slice(0, 160)).trim() + '.';
+  }
+  return text;
+};
+
+// Click-spark & celebratory loot-burst micro-interactions
 const triggerSpark = (
   e: React.MouseEvent<HTMLElement> | { clientX: number; clientY: number },
   color = '#EDEDEB',
@@ -169,14 +267,14 @@ const triggerSpark = (
   }, mode === 'loot' ? 620 : 420);
 };
 
-// motion-anything: spotlight-card cursor sheen tracking (GPU CSS vars, no re-render)
+// Spotlight-card cursor sheen tracking (GPU CSS vars, no re-render)
 const handleSpotlightMouseMove = (e: React.MouseEvent<HTMLElement>) => {
   const rect = e.currentTarget.getBoundingClientRect();
   e.currentTarget.style.setProperty('--mouse-x', `${e.clientX - rect.left}px`);
   e.currentTarget.style.setProperty('--mouse-y', `${e.clientY - rect.top}px`);
 };
 
-// motion-anything: count-up emphasis animation (GPU-friendly RAF with cubic ease-out)
+// Count-up emphasis animation (GPU-friendly RAF with cubic ease-out)
 const CountUpValue = ({ value, prefix = '', decimals = 0 }: { value: number; prefix?: string; decimals?: number }) => {
   const [display, setDisplay] = useState(value);
   useEffect(() => {
@@ -228,7 +326,7 @@ export function formatTypeBadge(type?: string): { label: string; tagClass: strin
     return { label: 'GAME', tagClass: 'game' };
   }
   if (upper === 'MOBILE GAME' || upper === 'MOBILE') {
-    return { label: 'MOBILE', tagClass: 'mobile' };
+    return { label: 'MOBILE GAME', tagClass: 'mobile' };
   }
   if (upper.includes('DLC')) {
     return { label: 'DLC', tagClass: 'dlc' };
@@ -239,6 +337,17 @@ export function formatTypeBadge(type?: string): { label: string; tagClass: strin
   return { label: upper, tagClass: type.toLowerCase().replace(/[^a-z0-9]/g, '') };
 }
 
+export function getFriendlyCategoryLabel(type?: string): string {
+  if (!type) return 'Game';
+  const clean = type.toLowerCase().replace(/_/g, ' ').trim();
+  if (clean.includes('mobile')) return 'Mobile Game';
+  if (clean.includes('dlc') || clean.includes('expansion') || clean.includes('add-on')) return 'DLC';
+  if (clean.includes('loot') || clean.includes('pack') || clean.includes('item')) return 'In-Game Loot';
+  if (clean.includes('beta') || clean.includes('alpha') || clean.includes('early access')) return 'Beta';
+  if (clean === 'game' || clean === 'full game') return 'Game';
+  return clean.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?: () => void } = {}) {
   const [route, setRoute] = useState<'landing' | 'home' | 'feed' | 'vault' | 'alerts' | 'settings' | 'game' | 'prime'>(() => {
     if (typeof window !== 'undefined') {
@@ -246,12 +355,16 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       const root = hash.split('/')[0];
       if (['home', 'feed', 'vault', 'alerts', 'settings', 'prime'].includes(root)) return root as any;
       if (root === 'game') return 'game';
-      return 'landing';
+      const isPWA = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true;
+      if (isPWA) return 'home';
+      return 'home';
     }
     return 'landing';
   });
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
+  const [gameOriginRoute, setGameOriginRoute] = useState<'feed' | 'home' | 'vault' | 'prime'>('feed');
   const [deals, setDeals] = useState<Deal[]>([]);
+  const [primeGames, setPrimeGames] = useState<Deal[]>([]);
   const [claimedDeals, setClaimedDeals] = useState<Deal[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -266,14 +379,67 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
   const [lightboxImageIndex, setLightboxImageIndex] = useState<number | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1);
   const [fullscreenTrailerUrl, setFullscreenTrailerUrl] = useState<string | null>(null);
+  const [liveKeyInfo, setLiveKeyInfo] = useState<KeyDropInfo | null>(null);
 
-  // User Profile
+  // User Profile & Onboarding
   const [userName, setUserName] = useState(() => {
     if (typeof window !== 'undefined') {
-      return localStorage.getItem('lq_desktop_username') || '';
+      return (
+        localStorage.getItem('claimr_user_name') ||
+        localStorage.getItem('lootquest_user_name') ||
+        localStorage.getItem('lq_desktop_username') ||
+        ''
+      );
     }
     return '';
   });
+
+  const [showOnboarding, setShowOnboarding] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const completed = localStorage.getItem('claimr_onboarding_completed');
+      const existing =
+        localStorage.getItem('claimr_user_name') ||
+        localStorage.getItem('lootquest_user_name') ||
+        localStorage.getItem('lq_desktop_username');
+      // If user hasn't saved a name yet and hasn't explicitly skipped/completed onboarding
+      return !completed && !existing;
+    }
+    return false;
+  });
+  const [onboardingInput, setOnboardingInput] = useState('');
+
+  // Sync Timestamp State
+  const [lastSyncedAt, setLastSyncedAt] = useState<number>(() => Date.now());
+
+  const getGreeting = useCallback((name?: string): string => {
+    const hour = new Date().getHours();
+    const part = hour < 5 ? 'Late night' : hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : hour < 22 ? 'Good evening' : 'Late night';
+    const clean = (name || '').trim();
+    return clean ? `${part}, ${clean}` : part;
+  }, []);
+
+  const handleCompleteOnboarding = useCallback((customName?: string) => {
+    const clean = (customName !== undefined ? customName : onboardingInput).trim();
+    if (clean) {
+      setUserName(clean);
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('claimr_user_name', clean);
+        localStorage.setItem('lootquest_user_name', clean);
+        localStorage.setItem('lq_desktop_username', clean);
+      }
+    }
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('claimr_onboarding_completed', 'true');
+    }
+    setShowOnboarding(false);
+  }, [onboardingInput]);
+
+  const handleSkipOnboarding = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('claimr_onboarding_completed', 'true');
+    }
+    setShowOnboarding(false);
+  }, []);
 
   // PWA update state
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
@@ -304,7 +470,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     if (typeof window !== 'undefined') {
       try {
         const s = localStorage.getItem('lq_desktop_filter_stores');
-        if (s) return JSON.parse(s);
+        if (s) {
+          const parsed = JSON.parse(s);
+          if (Array.isArray(parsed)) {
+            return Array.from(new Set(parsed.map((x: string) => (/epic.*mobile/i.test(String(x)) ? 'Epic Games' : String(x)))));
+          }
+        }
       } catch {}
     }
     return [];
@@ -317,7 +488,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       const s = localStorage.getItem('lq_desktop_sort_option');
       if (s === 'end' || s === 'new' || s === 'val') return s;
     }
-    return 'end';
+    return 'new';
   });
 
   const ALL_SETTINGS_STORES = [
@@ -387,34 +558,161 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
   const [hasNotifPermission, setHasNotifPermission] = useState(() => {
     return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
   });
+  const [isNotifBannerDismissed, setIsNotifBannerDismissed] = useState(() => {
+    try {
+      if (typeof window === 'undefined') return false;
+      // Clean up old legacy permanent dismissals so older visitors get a fresh chance
+      try {
+        localStorage.removeItem('claimr_dismissed_notif_banner');
+        localStorage.removeItem('lootquest_dismissed_notif_banner');
+      } catch {}
 
-  // Request notification permissions immediately on open if undecided (default) & activate background poller
+      if (localStorage.getItem('claimr_notifications_enabled') === 'true') return true;
+      return sessionStorage.getItem('claimr_dismissed_notif_banner_session') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [notifButtonState, setNotifButtonState] = useState<'idle' | 'enabling' | 'enabled'>('idle');
+  const [bannerAlertMessage, setBannerAlertMessage] = useState<string | null>(null);
+
+  // Blocked permission help modal state
+  const [isNotifBlocked, setIsNotifBlocked] = useState<boolean>(() => {
+    return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'denied';
+  });
+  const [showBlockedHelpModal, setShowBlockedHelpModal] = useState<boolean>(false);
+
+  // Floating Claim & Periodic Deal Alert Prompts
+  const [claimPromptData, setClaimPromptData] = useState<{ title: string } | null>(null);
+  const [showPeriodicPrompt, setShowPeriodicPrompt] = useState<boolean>(false);
+
+  // Gentle, non-annoying periodic reminder (after 25s, max once per 72 hours)
   useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      if (Notification.permission === 'default') {
-        requestNotificationPermissions().then((granted) => {
-          setHasNotifPermission(granted);
-          if (granted) {
-            registerWebPushSubscription().catch(() => {});
-          }
-        }).catch(() => {});
-      } else {
-        const isGranted = Notification.permission === 'granted';
-        setHasNotifPermission(isGranted);
-        if (isGranted) {
-          registerWebPushSubscription().catch(() => {});
-        }
+    if (typeof window === 'undefined') return;
+    if (hasNotifPermission) return;
+    if ('Notification' in window && Notification.permission === 'denied') return;
+
+    try {
+      const lastPrompt = localStorage.getItem('claimr_last_periodic_notif_prompt');
+      if (lastPrompt && Date.now() - parseInt(lastPrompt, 10) < 72 * 60 * 60 * 1000) {
+        return;
+      }
+      if (sessionStorage.getItem('claimr_dismissed_periodic_notif_session') === 'true') {
+        return;
+      }
+    } catch {}
+
+    const timer = setTimeout(() => {
+      setShowPeriodicPrompt(true);
+    }, 10000);
+
+    return () => clearTimeout(timer);
+  }, [hasNotifPermission]);
+
+  const handleDesktopEnableNotifs = async () => {
+    setBannerAlertMessage(null);
+
+    if (typeof window !== 'undefined') {
+      if (!('Notification' in window) || !('PushManager' in window)) {
+        setIsNotifBannerDismissed(false);
+        setBannerAlertMessage('Browser push is unavailable here (on iOS Safari, Add to Home Screen first) — or get instant drops on Discord.');
+        return;
+      }
+      if (Notification.permission === 'denied') {
+        setIsNotifBlocked(true);
+        setShowBlockedHelpModal(true);
+        setBannerAlertMessage('Notifications blocked. Click the lock/tune icon in your address bar to Allow.');
+        return;
       }
     }
+
+    setNotifButtonState('enabling');
+    try {
+      const granted = await requestNotificationPermissions();
+      if (granted) {
+        setNotifButtonState('enabled');
+        setHasNotifPermission(true);
+        setIsNotifBlocked(false);
+        setShowBlockedHelpModal(false);
+        setBannerAlertMessage(null);
+        await registerWebPushSubscription().catch((e) => console.warn('[DesktopWebApp] Push reg error:', e));
+        try {
+          localStorage.setItem('claimr_notifications_enabled', 'true');
+        } catch {}
+      } else {
+        setNotifButtonState('idle');
+        if (typeof window !== 'undefined' && 'Notification' in window) {
+          if (Notification.permission === 'denied') {
+            setIsNotifBlocked(true);
+            setShowBlockedHelpModal(true);
+            setBannerAlertMessage('Notifications blocked. Click the lock/tune icon in your address bar to Allow.');
+          } else {
+            setBannerAlertMessage('Please click "Allow" on the notification prompt in your browser.');
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[DesktopWebApp] Enable notif error:', err);
+      setNotifButtonState('idle');
+    }
+  };
+
+  const handleDesktopDismissNotif = () => {
+    setIsNotifBannerDismissed(true);
+    try {
+      sessionStorage.setItem('claimr_dismissed_notif_banner_session', 'true');
+    } catch {}
+  };
+
+  // Sync background web push only if already granted (never prompt on mount)
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'granted') {
+        setHasNotifPermission(true);
+        setIsNotifBlocked(false);
+        registerWebPushSubscription().catch(() => {});
+      } else if (Notification.permission === 'denied') {
+        setIsNotifBlocked(true);
+      }
+    }
+
+    // Listen for live permission changes (e.g. user toggles Allow in browser address bar)
+    if (typeof navigator !== 'undefined' && (navigator as any).permissions && (navigator as any).permissions.query) {
+      (navigator as any).permissions.query({ name: 'notifications' }).then((status: any) => {
+        status.onchange = () => {
+          if (status.state === 'granted') {
+            setHasNotifPermission(true);
+            setIsNotifBlocked(false);
+            setShowBlockedHelpModal(false);
+            setBannerAlertMessage(null);
+            registerWebPushSubscription().catch(() => {});
+            try {
+              localStorage.setItem('claimr_notifications_enabled', 'true');
+            } catch {}
+          } else if (status.state === 'denied') {
+            setIsNotifBlocked(true);
+            setHasNotifPermission(false);
+            setBannerAlertMessage('Notifications blocked. Click the lock/tune icon in your address bar to Allow.');
+          } else {
+            setIsNotifBlocked(false);
+            setHasNotifPermission(false);
+            setBannerAlertMessage(null);
+          }
+        };
+      }).catch(() => {});
+    }
+
     const stopPoller = startWebDealPoller();
     return () => {
       stopPoller();
     };
   }, []);
 
-  // Only send usage ping when user actually launches and uses the live app (not merely viewing the landing page)
+  // Only send usage ping once when user actually launches and uses the live app
+  const hasPingedUsageRef = useRef(false);
   useEffect(() => {
-    if (route !== 'landing') {
+    if (route !== 'landing' && !hasPingedUsageRef.current) {
+      hasPingedUsageRef.current = true;
       sendDailyPing();
     }
   }, [route]);
@@ -447,6 +745,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       localStorage.setItem('lq_desktop_username', trimmed || 'Hunter');
     }
     setSavedNameSuccess(true);
+    sendDailyPing(true);
     setTimeout(() => setSavedNameSuccess(false), 2200);
   }, [userName]);
 
@@ -510,13 +809,15 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       }
     } catch {}
 
-    try {
-      await fetch('https://lootquest-backend.onrender.com/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(feedbackEntry),
-      });
-    } catch {}
+    if (BACKEND_URL) {
+      try {
+        await fetch(`${BACKEND_URL}/feedback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(feedbackEntry),
+        });
+      } catch {}
+    }
 
     setFeedbackSending(false);
     setFeedbackSubmitted(true);
@@ -558,6 +859,31 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     }
   }, [filterTypes, filterMethods, filterStores, sortOption, settings]);
 
+  const hasMountedNotifSyncRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasMountedNotifSyncRef.current) {
+      hasMountedNotifSyncRef.current = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      const activeStores = ALL_SETTINGS_STORES.filter(
+        (k) => (settings as any)[k] !== false
+      );
+      const activeTypes = (['GAME', 'DLC', 'BETA'] as const)
+        .filter((k) => (settings as any)[k])
+        .map((t) => (t === 'GAME' ? 'Game' : t === 'DLC' ? 'DLC' : 'Beta'));
+
+      syncWebPushPreferences({
+        enabled: !!settings.notif,
+        platforms: [...activeStores],
+        types: activeTypes,
+        alwaysShow18Plus,
+      }).catch(() => {});
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [settings, alwaysShow18Plus]);
+
   useEffect(() => {
     if (typeof window !== 'undefined' && userName) {
       localStorage.setItem('lq_desktop_username', userName);
@@ -570,6 +896,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     dealsStore.init().then(() => {
       if (mounted) {
         setDeals(dealsStore.getActiveDeals());
+        setPrimeGames(dealsStore.getPrimeGames());
         setClaimedDeals(dealsStore.getVaultItems('All'));
         setAlwaysShow18Plus(dealsStore.getAlwaysShow18Plus());
         setLoading(false);
@@ -579,6 +906,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     const unsubscribe = dealsStore.subscribe(() => {
       if (mounted) {
         setDeals(dealsStore.getActiveDeals());
+        setPrimeGames(dealsStore.getPrimeGames());
         setClaimedDeals(dealsStore.getVaultItems('All'));
         setAlwaysShow18Plus(dealsStore.getAlwaysShow18Plus());
         setLoading(false);
@@ -672,6 +1000,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
 
           setSelectedGameId(urlDealId);
           setRoute('game');
+          // Always trigger a background sync on notification open so returning to feed has fresh deals
+          triggerSync(true);
         }
       } catch {}
 
@@ -696,6 +1026,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 isFromNotification: true,
               };
               dealsStore.upsertDeal(notifDeal);
+              triggerSync(false);
             }
           }
           if (e.data && e.data.type === 'CLAIMR_NOTIFICATION_CLICK') {
@@ -720,6 +1051,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               }
               setSelectedGameId(dealId);
               setRoute('game');
+              // Always trigger a sync so the feed is completely up to date when user comes out of the post
+              triggerSync(true);
             }
           }
         };
@@ -807,26 +1140,23 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     };
   }, [pendingClaimDealId]);
 
-  // 1-second interval to update countdown timer smoothly
-  const [, setTimerTick] = useState(0);
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setTimerTick((t) => t + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   const navigateTo = (newRoute: string, id?: string) => {
+    if (newRoute === 'game' && route !== 'game') {
+      setGameOriginRoute(
+        route === 'home' || route === 'vault' || route === 'prime' ? route : 'feed'
+      );
+    }
     if (typeof window !== 'undefined') {
       window.location.hash = id ? `${newRoute}/${id}` : newRoute;
     }
   };
 
-  const triggerSync = async (force = true) => {
+  const triggerSync = async (force = false) => {
     if (syncing) return;
     setSyncing(true);
     try {
       await dealsStore.sync(force);
+      setLastSyncedAt(Date.now());
     } finally {
       setSyncing(false);
     }
@@ -834,30 +1164,223 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
 
   const prevRouteRef = useRef(route);
   useEffect(() => {
-    // Whenever entering the app from landing or fresh load into app route, force a sync
+    // Trigger background sync when entering the live app from landing
     if (route !== 'landing' && prevRouteRef.current === 'landing') {
-      triggerSync(true);
+      triggerSync(false);
+    }
+    // When returning from a game post back to feed or home, ensure sync is refreshed
+    if ((route === 'feed' || route === 'home') && prevRouteRef.current === 'game') {
+      triggerSync(false);
     }
     prevRouteRef.current = route;
+  }, [route]);
+
+  // Trigger initial sync only when starting directly inside the app (skip for landing-page visitors)
+  useEffect(() => {
+    if (route !== 'landing') {
+      triggerSync(false);
+    }
+  }, []);
+
+  // Whenever the tab or window regains visibility inside the app, refresh if cooldown elapsed
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleVis = () => {
+      if (document.visibilityState === 'visible' && route !== 'landing') {
+        triggerSync(false);
+      }
+    };
+    window.addEventListener('visibilitychange', handleVis);
+    return () => window.removeEventListener('visibilitychange', handleVis);
   }, [route]);
 
   // Selectors from central dealsStore
   
 
-  const activeDeals = useMemo(() => dealsStore.getActiveDeals(), [deals]);
-  const heroDeal = useMemo(() => dealsStore.getHero(), [deals]);
-  const topRatedDeals = useMemo(() => dealsStore.getTopRated().slice(0, 8), [deals]);
-  const endingSoonDeals = useMemo(() => dealsStore.getEndingSoon(heroDeal?.id).slice(0, 8), [deals, heroDeal]);
+  const itchDisabledOnHome = (settings as any)['itch.io'] === false;
+
+  const activeDeals = useMemo(
+    () => dealsStore.getActiveDeals().filter((d) => !dealsStore.isDealExpiredForView(d) && !d.isExpired && d.expiryStatus !== 'EXPIRED'),
+    [deals]
+  );
+  const homeActiveDeals = useMemo(
+    () => (itchDisabledOnHome ? activeDeals.filter((d) => !isItchDeal(d)) : activeDeals),
+    [activeDeals, itchDisabledOnHome]
+  );
+  const heroDeal = useMemo(() => {
+    const h = dealsStore.getHero();
+    if (!h) return null;
+    if (itchDisabledOnHome && isItchDeal(h)) {
+      return homeActiveDeals.find((d) => !d.isBundleNotice && d.id !== 'prime-gaming-notice' && (!d.is18Plus || dealsStore.is18PlusRevealed(d.id) || alwaysShow18Plus)) || null;
+    }
+    return h;
+  }, [deals, itchDisabledOnHome, homeActiveDeals, alwaysShow18Plus]);
+  const topRatedDeals = useMemo(() => {
+    const list = dealsStore.getTopRated();
+    return (itchDisabledOnHome ? list.filter((d) => !isItchDeal(d)) : list).slice(0, 8);
+  }, [deals, itchDisabledOnHome]);
+  const endingSoonDeals = useMemo(() => {
+    const list = dealsStore.getEndingSoon(heroDeal?.id);
+    return (itchDisabledOnHome ? list.filter((d) => !isItchDeal(d)) : list).slice(0, 8);
+  }, [deals, heroDeal, itchDisabledOnHome]);
+
+  // Magazine-style Home selectors: Hero & Picks
+  const qualifyingDeals = useMemo(() => {
+    return homeActiveDeals.filter((d) => {
+      if (d.isBundleNotice || d.id === 'prime-gaming-notice') return false;
+      if (d.is18Plus && !dealsStore.is18PlusRevealed(d.id) && !alwaysShow18Plus) return false;
+      return true;
+    });
+  }, [homeActiveDeals, alwaysShow18Plus]);
+
+  const currentHero = useMemo(() => {
+    return heroDeal || qualifyingDeals[0] || null;
+  }, [heroDeal, qualifyingDeals]);
+
+  const pickDeals = useMemo(() => {
+    if (!currentHero) return [];
+    return qualifyingDeals.filter((d) => d.id !== currentHero.id).slice(0, 2);
+  }, [qualifyingDeals, currentHero]);
+
+  // Next upcoming free games state (can be 1, 2, 3 or more)
+  const [upcomingGames, setUpcomingGames] = useState<UpcomingGameInfo[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetchUpcomingFreeGames().then((games) => {
+      if (active) {
+        setUpcomingGames(games);
+      }
+    }).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeDeals]);
+
+  // Hero screenshots & crossfade state
+  const [heroScreenshots, setHeroScreenshots] = useState<string[]>([]);
+  const [heroImgIndex, setHeroImgIndex] = useState(0);
+  const [isHeroCoverHovered, setIsHeroCoverHovered] = useState(false);
+
+  useEffect(() => {
+    if (!currentHero) {
+      setHeroScreenshots([]);
+      setHeroImgIndex(0);
+      return;
+    }
+
+    let active = true;
+    setHeroImgIndex(0);
+
+    const initialShots: string[] = [];
+    if (Array.isArray(currentHero.screenshots)) {
+      for (const s of currentHero.screenshots) {
+        const url = typeof s === 'string' ? s : (s?.path_full || s?.path_thumbnail);
+        if (url && !initialShots.includes(url)) initialShots.push(url);
+      }
+    }
+    if (initialShots.length > 0) {
+      setHeroScreenshots(initialShots);
+    }
+
+    dealsStore.getScreenshotsForDeal(currentHero).then((shots) => {
+      if (!active || !Array.isArray(shots) || shots.length === 0) return;
+      const urls: string[] = [];
+      for (const s of shots) {
+        const url = typeof s === 'string' ? s : (s?.path_full || s?.path_thumbnail);
+        if (url && !urls.includes(url)) urls.push(url);
+      }
+      if (urls.length > 0) {
+        setHeroScreenshots(urls);
+      }
+    }).catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [currentHero?.id]);
+
+  const heroImages = useMemo(() => {
+    if (!currentHero) return [];
+    const base = currentHero.resolvedImage || currentHero.bannerImage || currentHero.image;
+    const list: string[] = [];
+    if (base) list.push(base);
+    for (const s of heroScreenshots) {
+      if (s && !list.includes(s)) {
+        list.push(s);
+      }
+    }
+    return list;
+  }, [currentHero, heroScreenshots]);
+
+  // Preload all hero images so crossfade never waits or shows partial images
+  useEffect(() => {
+    if (typeof window === 'undefined' || heroImages.length === 0) return;
+    heroImages.forEach((src) => {
+      if (src) {
+        const img = new Image();
+        img.src = src;
+      }
+    });
+  }, [heroImages]);
+
+  // Crossfade timer: rotate through screenshots with next-image preloaded, pause on hover
+  useEffect(() => {
+    if (heroImages.length <= 1 || isHeroCoverHovered) return;
+    const timer = setInterval(() => {
+      const nextIdx = (heroImgIndex + 1) % heroImages.length;
+      const nextSrc = heroImages[nextIdx];
+      if (nextSrc) {
+        const pre = new Image();
+        pre.onload = () => {
+          setHeroImgIndex(nextIdx);
+        };
+        pre.onerror = () => {
+          setHeroImgIndex(nextIdx);
+        };
+        pre.src = nextSrc;
+      } else {
+        setHeroImgIndex(nextIdx);
+      }
+    }, 4200);
+    return () => clearInterval(timer);
+  }, [heroImages, heroImgIndex, isHeroCoverHovered]);
+
+  const heroDescription = useMemo(() => {
+    return getHeroShortDescription(currentHero);
+  }, [currentHero]);
 
   // Selected game for detail view
   const activeSelectedGame = useMemo(() => {
     if (!selectedGameId) return null;
+    const matchedUpcoming = upcomingGames.find((u) => u.deal && u.deal.id === selectedGameId);
+    if (matchedUpcoming?.deal) {
+      return matchedUpcoming.deal;
+    }
     return (
       activeDeals.find((d) => d.id === selectedGameId) ||
+      primeGames.find((d) => d.id === selectedGameId) ||
       claimedDeals.find((d) => d.id === selectedGameId) ||
       null
     );
-  }, [selectedGameId, activeDeals, claimedDeals]);
+  }, [selectedGameId, activeDeals, primeGames, claimedDeals, upcomingGames]);
+
+  // Listen to live key drop updates for the currently selected game
+  useEffect(() => {
+    if (!activeSelectedGame) return;
+    const unsub = keyDropEnrichmentService.subscribe(() => {
+      const enriched = keyDropEnrichmentService.enrichSynchronously(activeSelectedGame);
+      if (enriched.remainingKeys || enriched.requiredArp || enriched.requiredTier) {
+        setLiveKeyInfo({
+          remainingKeys: enriched.remainingKeys,
+          requiredArp: enriched.requiredArp,
+          requiredTier: enriched.requiredTier,
+          timestamp: Date.now(),
+        });
+      }
+    });
+    return unsub;
+  }, [activeSelectedGame?.id]);
 
   // Load screenshots and Steam metadata when game detail opens
   useEffect(() => {
@@ -867,10 +1390,29 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       setEnrichedGameData(null);
       setDesktopPlaytime(null);
       setFullscreenTrailerUrl(null);
+      setLiveKeyInfo(null);
       return;
     }
 
     let active = true;
+
+    // Fast synchronous preview from cache / deal fields
+    const syncInfo = keyDropEnrichmentService.enrichSynchronously(activeSelectedGame);
+    if (syncInfo.remainingKeys || syncInfo.requiredArp || syncInfo.requiredTier) {
+      setLiveKeyInfo({
+        remainingKeys: syncInfo.remainingKeys,
+        requiredArp: syncInfo.requiredArp,
+        requiredTier: syncInfo.requiredTier,
+        timestamp: Date.now(),
+      });
+    }
+
+    // Live background key enrichment
+    keyDropEnrichmentService.enrichDealLive(activeSelectedGame).then((info) => {
+      if (active && info) {
+        setLiveKeyInfo(info);
+      }
+    }).catch(() => {});
 
     // 1. Fetch real screenshots (Steam / Epic)
     dealsStore.getScreenshotsForDeal(activeSelectedGame).then((shots) => {
@@ -925,6 +1467,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             setEnrichedGameData((prev) => ({
               ...(prev || {}),
               ...steamData,
+              aboutGame: steamData.description || prev?.aboutGame,
+              description: steamData.description || prev?.description,
             }));
 
             if (steamData.trailerUrl) {
@@ -996,11 +1540,15 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
   // Merged game detail with on-demand enriched data
   const game = useMemo(() => {
     if (!activeSelectedGame) return null;
+    const baseWithKeys = keyDropEnrichmentService.enrichSynchronously(activeSelectedGame);
     return {
-      ...activeSelectedGame,
+      ...baseWithKeys,
       ...(enrichedGameData || {}),
+      ...(typeof liveKeyInfo?.remainingKeys === 'number' ? { remainingKeys: liveKeyInfo.remainingKeys } : {}),
+      ...(typeof liveKeyInfo?.requiredArp === 'number' ? { requiredArp: liveKeyInfo.requiredArp } : {}),
+      ...(liveKeyInfo?.requiredTier ? { requiredTier: liveKeyInfo.requiredTier } : {}),
     };
-  }, [activeSelectedGame, enrichedGameData]);
+  }, [activeSelectedGame, enrichedGameData, liveKeyInfo]);
 
   // Sync document.title
   useEffect(() => {
@@ -1014,41 +1562,6 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
   }, [route, game?.title]);
 
 
-  // motion-anything: decrypted-text cyberpunk title resolve
-  const [scrambledTitle, setScrambledTitle] = useState('');
-  useEffect(() => {
-    if (!game?.title) {
-      setScrambledTitle('');
-      return;
-    }
-    const clean = cleanDisplayTitle(game.title);
-    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setScrambledTitle(clean);
-      return;
-    }
-    const chars = '!<>-_/[]{}=+*^?#';
-    let frame = 0;
-    const totalFrames = 10;
-    const interval = setInterval(() => {
-      frame++;
-      let result = '';
-      for (let i = 0; i < clean.length; i++) {
-        if (i < (frame / totalFrames) * clean.length) {
-          result += clean[i];
-        } else if (clean[i] === ' ') {
-          result += ' ';
-        } else {
-          result += chars[Math.floor(Math.random() * chars.length)];
-        }
-      }
-      setScrambledTitle(result);
-      if (frame >= totalFrames) {
-        clearInterval(interval);
-        setScrambledTitle(clean);
-      }
-    }, 24);
-    return () => clearInterval(interval);
-  }, [game?.id]);
 
   // Filtered Feed Deals
   const filteredFeedDeals = useMemo(() => {
@@ -1075,8 +1588,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
         }
         // Store filter
         if (filterStores.length > 0) {
-          const plat = (d.platform || '').toLowerCase();
-          const matches = filterStores.some((s) => plat.includes(s.toLowerCase()));
+          const matches = filterStores.some((s) => matchesWebStoreFilter(d, s));
           if (!matches) return false;
         }
 
@@ -1101,23 +1613,39 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       })
       .sort((a, b) => {
         if (sortOption === 'end') {
+          const now = Date.now();
           const aEnd = a.endDate ? parseDateToMs(a.endDate) : 9e15;
           const bEnd = b.endDate ? parseDateToMs(b.endDate) : 9e15;
-          return aEnd - bEnd;
+          const aRem = !isNaN(aEnd) && aEnd > now ? aEnd - now : Infinity;
+          const bRem = !isNaN(bEnd) && bEnd > now ? bEnd - now : Infinity;
+          if (aRem !== bRem) return aRem - bRem;
+          const aPub = a.publishedAt ?? a.createdAt ?? a.firstSeenAt ?? 0;
+          const bPub = b.publishedAt ?? b.createdAt ?? b.firstSeenAt ?? 0;
+          if (bPub !== aPub) return bPub - aPub;
+          return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
         }
         if (sortOption === 'new') {
-          return (b.createdAt || 0) - (a.createdAt || 0);
+          const aPub = a.publishedAt ?? a.createdAt ?? a.firstSeenAt ?? 0;
+          const bPub = b.publishedAt ?? b.createdAt ?? b.firstSeenAt ?? 0;
+          if (bPub !== aPub) {
+            return bPub - aPub;
+          }
+          return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
         }
         if (sortOption === 'val') {
           const aVal = typeof a.worth === 'number' ? a.worth : parseFloat(String(a.worth || 0).replace(/[^0-9.]/g, '')) || 0;
           const bVal = typeof b.worth === 'number' ? b.worth : parseFloat(String(b.worth || 0).replace(/[^0-9.]/g, '')) || 0;
-          return bVal - aVal;
+          if (bVal !== aVal) return bVal - aVal;
+          const aPub = a.publishedAt ?? a.createdAt ?? a.firstSeenAt ?? 0;
+          const bPub = b.publishedAt ?? b.createdAt ?? b.firstSeenAt ?? 0;
+          if (bPub !== aPub) return bPub - aPub;
+          return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
         }
-        return 0;
+        return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
       });
-  }, [activeDeals, searchQuery, filterTypes, filterMethods, filterStores, sortOption]);
+  }, [activeDeals, searchQuery, filterTypes, filterMethods, filterStores, sortOption, settings]);
 
-  // Available store filters list
+  // Available store filters list (Steam first, Epic second, GOG third, then descending order of games count)
   const availableStores = useMemo(() => {
     const set = new Set<string>();
     activeDeals.forEach((d) => {
@@ -1131,7 +1659,30 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       else if (p.toLowerCase().includes('prime') || p.toLowerCase().includes('amazon')) set.add('Prime Gaming');
       else set.add(p.split(' ')[0] || 'Other');
     });
-    return Array.from(set).sort();
+
+    const priorityOrder = ['Steam', 'Epic Games', 'GOG'];
+
+    const getStoreDealCount = (storeName: string): number => {
+      return activeDeals.filter((d) => matchesWebStoreFilter(d, storeName)).length;
+    };
+
+    return Array.from(set).sort((a, b) => {
+      const aIdx = priorityOrder.indexOf(a);
+      const bIdx = priorityOrder.indexOf(b);
+
+      // 1. Steam first (#1), Epic Games second (#2), GOG third (#3)
+      if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+      if (aIdx !== -1) return -1;
+      if (bIdx !== -1) return 1;
+
+      // 2. All remaining stores in descending order of active games count
+      const aCount = getStoreDealCount(a);
+      const bCount = getStoreDealCount(b);
+      if (bCount !== aCount) return bCount - aCount;
+
+      // 3. Alphabetical tie-breaker
+      return a.localeCompare(b);
+    });
   }, [activeDeals]);
 
   const MAIN_STORES = ['Steam', 'Epic Games', 'GOG', 'Prime Gaming', 'itch.io', 'Xbox', 'PlayStation'];
@@ -1143,7 +1694,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     }
     if (!showAllStores) {
       return availableStores.filter(
-        (s) =>
+        (s, idx) =>
+          idx < 6 ||
           MAIN_STORES.some((m) => s.toLowerCase().includes(m.toLowerCase())) ||
           filterStores.includes(s)
       );
@@ -1161,16 +1713,15 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     return leftMs > 0 && leftMs < 12 * 3600 * 1000; // Under 12 hours
   };
 
-  const getCountdownParts = (deal: Deal | null | undefined) => {
-    if (!deal || !deal.endDate) return [[0, 'Days'], [0, 'Hrs'], [0, 'Min'], [0, 'Sec']];
+  const getRemainingPercent = (deal: Deal | null | undefined): number => {
+    if (!deal || !deal.endDate) return 45;
     const end = parseDateToMs(deal.endDate);
-    const s = Math.max(0, (end - Date.now()) / 1000);
-    return [
-      [Math.floor(s / 86400), 'Days'],
-      [Math.floor((s % 86400) / 3600), 'Hrs'],
-      [Math.floor((s % 3600) / 60), 'Min'],
-      [Math.floor(s % 60), 'Sec'],
-    ];
+    const now = Date.now();
+    const remainingMs = end - now;
+    if (remainingMs <= 0) return 0;
+    const maxWindow = 7 * 24 * 3600 * 1000;
+    const pct = Math.min(100, Math.max(8, (remainingMs / maxWindow) * 100));
+    return Math.round(pct);
   };
 
   const getCleanPrice = (deal: Deal): { original: string; free: boolean } => {
@@ -1191,6 +1742,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
   const getStoreDisplayName = (platform?: string) => {
     if (!platform) return 'Game';
     const p = platform.toLowerCase();
+    if (p.includes('epic') && p.includes('mobile')) return 'Epic Mobile';
     if (p.includes('steam')) return 'Steam';
     if (p.includes('epic')) return 'Epic';
     if (p.includes('gog')) return 'GOG';
@@ -1246,7 +1798,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     const is18Gated = (!!d.is18Plus || !!d.isNsfw) && !dealsStore.is18PlusRevealed(d.id) && !alwaysShow18Plus;
     const hasImage = !is18Gated && !!artworkUrl && !failedImages[d.id];
 
-    const isPrimeDeal = d.id === 'prime-gaming-notice' || d.isBundleNotice || (d.platform || '').toLowerCase().includes('prime');
+    const isPrimeNoticeCard = d.id === 'prime-gaming-notice' || Boolean(d.isBundleNotice);
     const rawStoreUrl = d.giveawayUrl || d.url || d.storeUrl || '';
     const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
 
@@ -1262,7 +1814,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             return;
           }
           triggerSpark(e);
-          if (isPrimeDeal) {
+          if (isPrimeNoticeCard) {
             navigateTo('prime');
           } else {
             navigateTo('game', d.id);
@@ -1271,7 +1823,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             if ((e.target as HTMLElement).closest('.quick-claim-pill')) return;
-            if (isPrimeDeal) {
+            if (isPrimeNoticeCard) {
               navigateTo('prime');
             } else {
               navigateTo('game', d.id);
@@ -1280,20 +1832,21 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
         }}
       >
         <div className="art">
-          {directStoreUrl && !isPrimeDeal && !is18Gated && (
+          {directStoreUrl && !isPrimeNoticeCard && !is18Gated && !claimedNow && (
             <a
               href={directStoreUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="quick-claim-pill"
               title={`Claim on ${storeName}`}
+              aria-label={`Claim on ${storeName}`}
               onClick={(e) => {
                 e.stopPropagation();
                 triggerSpark(e, '#FFD700', 'loot');
                 setPendingClaimDealId(d.id);
               }}
             >
-              Claim ↗
+              <StoreLogo store={storeName} size={15} />
             </a>
           )}
           {is18Gated ? (
@@ -1331,6 +1884,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             <img
               src={artworkUrl}
               alt={d.title}
+              loading="lazy"
+              decoding="async"
               onError={() => {
                 setFailedImages((prev) => ({ ...prev, [d.id]: true }));
               }}
@@ -1353,7 +1908,31 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
           <div className="row" style={{ justifyContent: 'space-between' }}>
             <span>
               {claimedNow ? (
-                <span className="claimed">Claimed &#10003;</span>
+                <span className="claimed" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <span>Claimed</span>
+                  <button
+                    type="button"
+                    title="Remove from Vault"
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: '0 2px',
+                      color: 'var(--mu)',
+                      fontSize: '11px',
+                      textDecoration: 'underline',
+                      cursor: 'pointer',
+                      transition: 'color 0.15s ease',
+                    }}
+                    onMouseEnter={(e) => (e.currentTarget.style.color = '#EF4444')}
+                    onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mu)')}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      await dealsStore.unclaimDeal(d.id, d.title);
+                    }}
+                  >
+                    Undo
+                  </button>
+                </span>
               ) : priceInfo.original ? (
                 <>
                   <span className="old">{priceInfo.original}</span>{' '}
@@ -1367,7 +1946,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               className={`m ${hotNow ? 'hot-pulse' : ''}`}
               style={{ color: hotNow ? 'var(--time)' : 'var(--mu)' }}
             >
-              {extraMeta || (d.endDate ? getTimeLeft(d.endDate) : 'Active')}
+              {extraMeta || (d.endDate ? getTimeLeft(d.endDate, d.platform) : 'Active')}
             </span>
           </div>
         </div>
@@ -1426,6 +2005,516 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
         .sync-icon-spin {
           animation: claimr-spin 0.8s linear infinite;
         }
+
+        /* Uiverse Radar Notification Bell */
+        .uiverse-notif-loader {
+          height: 32px;
+          background-color: #1c1d22;
+          border: 1px solid var(--bd);
+          border-radius: 7px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          position: relative;
+          cursor: pointer;
+          transition: background-color 0.2s ease, border-color 0.2s ease, padding 0.2s ease;
+          box-sizing: border-box;
+          flex-shrink: 0;
+          color: #ffffff;
+        }
+        .uiverse-notif-loader.active {
+          width: 32px;
+          padding: 0;
+        }
+        .uiverse-notif-loader.inactive {
+          padding: 0 12px 0 10px;
+          gap: 8px;
+          background-color: rgba(245, 158, 11, 0.08);
+          border-color: rgba(245, 158, 11, 0.35);
+        }
+        .uiverse-notif-loader.inactive:hover {
+          background-color: rgba(245, 158, 11, 0.16);
+          border-color: rgba(245, 158, 11, 0.65);
+        }
+        .uiverse-notif-loader.blocked {
+          padding: 0 12px 0 10px;
+          gap: 8px;
+          background-color: rgba(245, 158, 11, 0.08);
+          border-color: rgba(245, 158, 11, 0.45);
+        }
+        .uiverse-notif-loader.blocked:hover {
+          background-color: rgba(245, 158, 11, 0.16);
+          border-color: rgba(245, 158, 11, 0.75);
+        }
+        .uiverse-notif-label {
+          font-family: inherit;
+          font-size: 12px;
+          font-weight: 600;
+          color: #ededeb;
+          white-space: nowrap;
+          letter-spacing: -0.01em;
+        }
+        .uiverse-notif-loader svg {
+          color: rgba(255, 255, 255, 0.75);
+          transform: scale(1.05);
+          transition: color 0.2s ease;
+          flex-shrink: 0;
+        }
+        .uiverse-notif-loader:hover svg {
+          color: #ffffff;
+        }
+        .uiverse-notif-point {
+          position: absolute;
+          bottom: -2px;
+          left: -2px;
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .uiverse-notif-point.active {
+          background-color: rgb(0, 255, 0);
+        }
+        .uiverse-notif-point.inactive {
+          background-color: rgb(245, 158, 11);
+        }
+        .uiverse-notif-point.blocked {
+          background-color: rgb(245, 158, 11);
+        }
+        .uiverse-notif-point::before {
+          content: "";
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          border-radius: 50%;
+        }
+        .uiverse-notif-point.active::before {
+          background-color: rgb(0, 255, 0);
+          animation: loop-point-green 1.2s infinite;
+        }
+        .uiverse-notif-point.inactive::before {
+          background-color: rgb(245, 158, 11);
+          animation: loop-point-amber 1.2s infinite;
+        }
+        .uiverse-notif-point.blocked::before {
+          background-color: rgb(245, 158, 11);
+          animation: loop-point-amber 1.5s infinite;
+        }
+        @keyframes loop-point-green {
+          0% {
+            background-color: rgb(0, 255, 0);
+            width: 1px;
+            height: 1px;
+          }
+          100% {
+            background-color: rgba(0, 255, 0, 0);
+            width: 22px;
+            height: 22px;
+          }
+        }
+        @keyframes loop-point-amber {
+          0% {
+            background-color: rgb(245, 158, 11);
+            width: 1px;
+            height: 1px;
+          }
+          100% {
+            background-color: rgba(245, 158, 11, 0);
+            width: 22px;
+            height: 22px;
+          }
+        }
+
+        /* Floating Deal Alert Toast (Claim moment & Periodic) */
+        .claimr-floating-prompt {
+          position: fixed;
+          bottom: 24px;
+          right: 24px;
+          max-width: 380px;
+          width: calc(100vw - 48px);
+          background: #14151a;
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          border-radius: 12px;
+          padding: 16px;
+          box-shadow: 0 16px 40px rgba(0, 0, 0, 0.75), 0 0 20px rgba(255, 255, 255, 0.05);
+          z-index: 1000;
+          animation: claimr-slide-in 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+        @keyframes claimr-slide-in {
+          from {
+            opacity: 0;
+            transform: translateY(20px) scale(0.97);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0) scale(1);
+          }
+        }
+
+        /* ─── CLAIMR HOME TEMPLATE CSS (Strictly scoped to Home) ─── */
+        .wrap-home {
+          max-width: 1200px;
+          width: 100%;
+          min-height: calc(100vh - 60px);
+          min-height: calc(100dvh - 60px);
+          display: flex;
+          flex-direction: column;
+        }
+
+        .claimr-home-view {
+          --home-ink: #efefec;
+          --home-dim: #9a9a96;
+          --home-faint: #5d5d5a;
+          --home-line: #1b1b1a;
+          --home-free: #5fd7a0;
+          --home-amber: #f0b44c;
+          --home-red: #ef6a5e;
+          --home-glow: #d9b83a;
+          width: 100%;
+          min-height: calc(100vh - 76px);
+          min-height: calc(100dvh - 76px);
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          box-sizing: border-box;
+          padding: 12px 0 20px;
+          flex: 1;
+        }
+
+        /* Hero Fold: Vertically centered to fill available screen height */
+        .claimr-home-view .home-hero-fold {
+          flex: 1;
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+          width: 100%;
+          padding: 0;
+          box-sizing: border-box;
+        }
+
+        /* greeting inside hero left column */
+        .claimr-home-view .hero-greet {
+          font-size: clamp(24px, 2.6vw, 34px);
+          line-height: 1.22;
+          font-weight: 400;
+          color: rgba(239, 239, 236, 0.72);
+          margin: 0 0 40px;
+          letter-spacing: -0.02em;
+          white-space: normal;
+          word-break: break-word;
+        }
+
+        .claimr-home-view .hero-desc {
+          font-size: 14px;
+          line-height: 1.5;
+          color: var(--home-dim);
+          margin: 0 0 16px;
+          display: -webkit-box;
+          -webkit-line-clamp: 2;
+          -webkit-box-orient: vertical;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          max-width: 520px;
+        }
+
+        /* hero */
+        .claimr-home-view .hero {
+          position: relative;
+          display: grid;
+          grid-template-columns: 1fr 1.15fr;
+          gap: clamp(36px, 4.5vw, 64px);
+          align-items: center;
+          width: 100%;
+          overflow: visible;
+        }
+        .claimr-home-view .hero .meta {
+          color: var(--home-dim);
+          font-size: 13px;
+          font-weight: 500;
+        }
+        .claimr-home-view .hero .meta b {
+          color: var(--home-ink);
+          font-weight: 600;
+        }
+        .claimr-home-view h2.title {
+          font-size: clamp(38px, 4.5vw, 64px);
+          line-height: 1.05;
+          letter-spacing: -.035em;
+          font-weight: 800;
+          margin: 8px 0 16px;
+          color: var(--home-ink);
+        }
+        .claimr-home-view .hero .price {
+          display: flex;
+          align-items: baseline;
+          gap: 12px;
+          font-size: 18px;
+        }
+        .claimr-home-view .hero .price s {
+          color: var(--home-faint);
+          text-decoration: line-through;
+        }
+        .claimr-home-view .hero .price strong {
+          color: var(--home-free);
+          font-weight: 800;
+          font-size: 24px;
+          letter-spacing: -.01em;
+        }
+        .claimr-home-view .track {
+          height: 4px;
+          background: #1a1a19;
+          border-radius: 4px;
+          overflow: hidden;
+        }
+        .claimr-home-view .track i {
+          display: block;
+          height: 100%;
+          border-radius: 4px;
+          transition: width 0.3s ease;
+        }
+        .claimr-home-view .actions {
+          display: flex;
+          align-items: center;
+          gap: 20px;
+          margin-top: 20px;
+        }
+        .claimr-home-view .btn-claim {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          background: #ffffff;
+          color: #000000;
+          font-family: inherit;
+          font-weight: 700;
+          font-size: 15px;
+          border: 0;
+          border-radius: 10px;
+          padding: 13px 26px;
+          cursor: pointer;
+          transition: transform .15s, background .15s;
+        }
+        .claimr-home-view .btn-claim:hover {
+          background: #f0f0f0;
+          transform: translateY(-1px);
+        }
+        .claimr-home-view .quiet {
+          color: var(--home-dim);
+          font-size: 13px;
+          font-weight: 500;
+          border-bottom: 1px solid #2c2c2a;
+          cursor: pointer;
+          text-decoration: none;
+          transition: color 0.15s;
+        }
+        .claimr-home-view .quiet:hover {
+          color: var(--home-ink);
+        }
+
+        .claimr-home-view .cover {
+          position: relative;
+          aspect-ratio: 16/10;
+          border-radius: 20px;
+          isolation: isolate;
+          width: 100%;
+        }
+        .claimr-home-view .cover .art {
+          position: absolute;
+          inset: 0;
+          border-radius: 20px;
+          overflow: hidden;
+          display: grid;
+          place-items: end start;
+          border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .claimr-home-view .cover-slide {
+          position: absolute;
+          inset: 0;
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          transition: opacity 0.5s ease-in-out;
+          pointer-events: none;
+        }
+        .claimr-home-view .hero-img-badge {
+          position: absolute;
+          bottom: 12px;
+          left: 12px;
+          z-index: 3;
+          background: rgba(0, 0, 0, 0.65);
+          backdrop-filter: blur(8px);
+          -webkit-backdrop-filter: blur(8px);
+          border: 1px solid rgba(255, 255, 255, 0.1);
+          padding: 4px 8px;
+          border-radius: 6px;
+          font-size: 11px;
+          font-weight: 500;
+          color: rgba(255, 255, 255, 0.85);
+          letter-spacing: 0.02em;
+          pointer-events: none;
+          user-select: none;
+          line-height: 1;
+        }
+
+        /* Up next row placed just above bottom bar */
+        .claimr-home-view .home-upcoming-wrapper {
+          width: 100%;
+          margin-top: auto;
+          margin-bottom: 12px;
+        }
+        .claimr-home-view .home-upcoming-kicker {
+          display: block;
+          font-size: 11px;
+          font-weight: 600;
+          text-transform: uppercase;
+          letter-spacing: 0.08em;
+          color: var(--home-dim);
+          margin-bottom: 6px;
+          padding-left: 2px;
+        }
+        .claimr-home-view .home-upcoming-list {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          width: 100%;
+        }
+        .claimr-home-view .home-upcoming-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          width: 100%;
+          padding: 10px 14px;
+          background: rgba(255, 255, 255, 0.02);
+          border: 1px solid rgba(255, 255, 255, 0.06);
+          border-radius: 12px;
+          box-sizing: border-box;
+          transition: background 0.15s, border-color 0.15s;
+        }
+        .claimr-home-view .home-upcoming-row:hover {
+          background: rgba(255, 255, 255, 0.035);
+          border-color: rgba(255, 255, 255, 0.1);
+        }
+        .claimr-home-view .upcoming-left {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          min-width: 0;
+        }
+        .claimr-home-view .upcoming-thumb {
+          width: 48px;
+          height: 32px;
+          border-radius: 6px;
+          object-fit: cover;
+          flex-shrink: 0;
+          background: #141416;
+        }
+        .claimr-home-view .upcoming-thumb-fallback {
+          width: 48px;
+          height: 32px;
+          border-radius: 6px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          background: #141416;
+          flex-shrink: 0;
+        }
+        .claimr-home-view .upcoming-meta {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          min-width: 0;
+        }
+        .claimr-home-view .upcoming-title {
+          font-size: 13px;
+          font-weight: 600;
+          color: var(--home-ink);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .claimr-home-view .upcoming-sub {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 11px;
+          color: var(--home-dim);
+        }
+        .claimr-home-view .upcoming-store {
+          color: var(--home-dim);
+        }
+        .claimr-home-view .upcoming-dot {
+          color: var(--home-faint);
+        }
+        .claimr-home-view .upcoming-price s {
+          color: var(--home-faint);
+          margin-right: 4px;
+        }
+        .claimr-home-view .upcoming-price strong {
+          color: var(--home-free);
+          font-weight: 700;
+        }
+        .claimr-home-view .upcoming-right {
+          flex-shrink: 0;
+          margin-left: 16px;
+        }
+        .claimr-home-view .upcoming-time-badge {
+          font-size: 12px;
+          font-weight: 600;
+          color: var(--home-amber);
+          font-variant-numeric: tabular-nums;
+        }
+
+        /* pinned bottom bar */
+        .claimr-home-view .home-bottom-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          width: 100%;
+          padding-top: 14px;
+          margin-top: 0;
+          border-top: 1px solid rgba(255, 255, 255, 0.06);
+        }
+        .claimr-home-view .small-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          background: #ffffff;
+          color: #000000;
+          font-family: inherit;
+          font-weight: 700;
+          font-size: 13px;
+          border: 0;
+          border-radius: 8px;
+          padding: 8px 16px;
+          cursor: pointer;
+          transition: background .15s, transform .15s;
+        }
+        .claimr-home-view .small-btn:hover {
+          background: #f0f0f0;
+          transform: translateY(-1px);
+        }
+        .claimr-home-view .home-feed-link {
+          color: var(--home-dim);
+          font-size: 13px;
+          font-weight: 500;
+          text-decoration: none;
+          transition: color 0.15s;
+        }
+        .claimr-home-view .home-feed-link:hover {
+          color: var(--home-ink);
+        }
+
+        @media (max-width: 860px) {
+          .claimr-home-view .home-hero-fold { padding: 16px 0; }
+          .claimr-home-view .hero { grid-template-columns: 1fr; gap: 28px; padding-top: 8px; }
+          .claimr-home-view .cover { order: -1; }
+          .claimr-home-view .home-bottom-row { flex-direction: column; align-items: flex-start; gap: 12px; }
+          .claimr-home-view .home-upcoming-row { flex-direction: column; align-items: flex-start; gap: 8px; }
+          .claimr-home-view .upcoming-right { margin-left: 0; }
+          .claimr-home-view .hero-greet { margin-bottom: 24px; }
+        }
+        @media (prefers-reduced-motion: reduce) { .claimr-home-view .btn-claim { transition: none; } }
       ` }} />
 
       {/* HEADER */}
@@ -1453,16 +2542,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               }}
             />
           </div>
-          <nav className="desktop-nav-links" aria-label="Main navigation">
-            <a
-              href="#landing"
-              onClick={(e) => {
-                e.preventDefault();
-                navigateTo('landing');
-              }}
-            >
-              Overview
-            </a>
+          <nav className="desktop-nav-links" aria-label="Main navigation" style={{ display: 'flex', gap: '26px', alignItems: 'center' }}>
             <a
               className={route === 'home' ? 'on' : ''}
               href="#home"
@@ -1474,26 +2554,14 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               Home
             </a>
             <a
-              className={route === 'feed' ? 'on' : ''}
+              className={route === 'feed' || (route === 'game' && gameOriginRoute === 'feed') ? 'on' : ''}
               href="#feed"
               onClick={(e) => {
                 e.preventDefault();
                 navigateTo('feed');
               }}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
               Feed
-              <span
-                className="radar-ping"
-                style={{
-                  width: '6px',
-                  height: '6px',
-                  borderRadius: '50%',
-                  background: 'var(--gr)',
-                  display: 'inline-block',
-                }}
-                title="Live deals feed active"
-              />
             </a>
             <a
               className={route === 'vault' ? 'on' : ''}
@@ -1550,158 +2618,321 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               </svg>
               <span>{syncing ? 'Syncing...' : 'Sync'}</span>
             </button>
-            {onSwitchToMobile && (
-              <button
-                onClick={onSwitchToMobile}
-                className="btn o"
-                style={{ padding: '7px 13px', fontSize: '12px' }}
-                title="Switch to Mobile App View"
-              >
-                Mobile View
-              </button>
-            )}
+
+            <a
+              href={DISCORD_INVITE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="sync-btn"
+              title="Get instant #free-games drop alerts in Discord"
+              aria-label="Join Claimr Discord"
+              style={{ textDecoration: 'none' }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.061 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.894.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
+              </svg>
+              <span>Discord</span>
+            </a>
+
+            {/* UIVERSE RADAR BELL BUTTON (Shows green when alerts active, red pulsing dot + "Turn on Alerts" when disabled) */}
+            <button
+              type="button"
+              className={`uiverse-notif-loader ${hasNotifPermission ? 'active' : isNotifBlocked ? 'blocked' : 'inactive'}`}
+              onClick={() => {
+                if (!hasNotifPermission) {
+                  setIsNotifBannerDismissed(false);
+                  handleDesktopEnableNotifs();
+                }
+              }}
+              title={
+                hasNotifPermission
+                  ? 'Browser alerts active'
+                  : isNotifBlocked
+                  ? 'Notifications are blocked in your browser — Click for quick unblock guide'
+                  : 'Turn on instant free game alerts'
+              }
+              aria-label={
+                hasNotifPermission
+                  ? 'Browser alerts active'
+                  : isNotifBlocked
+                  ? 'Notifications are blocked — Click for unblock guide'
+                  : 'Turn on alerts'
+              }
+            >
+              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                {isNotifBlocked ? (
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    height="15"
+                    width="15"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    style={{ color: '#FF9500' }}
+                  >
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                ) : (
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    height="16"
+                    width="16"
+                    xmlns="http://www.w3.org/2000/svg"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M12 5.365V3m0 2.365a5.338 5.338 0 0 1 5.133 5.368v1.8c0 2.386 1.867 2.982 1.867 4.175 0 .593 0 1.292-.538 1.292H5.538C5 18 5 17.301 5 16.708c0-1.193 1.867-1.789 1.867-4.175v-1.8A5.338 5.338 0 0 1 12 5.365ZM8.733 18c.094.852.306 1.54.944 2.112a3.48 3.48 0 0 0 4.646 0c.638-.572 1.236-1.26 1.33-2.112h-6.92Z"
+                      strokeWidth="2"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      stroke="currentColor"
+                    />
+                  </svg>
+                )}
+                <div className={`uiverse-notif-point ${hasNotifPermission ? 'active' : isNotifBlocked ? 'blocked' : 'inactive'}`} />
+              </div>
+              {!hasNotifPermission && (
+                <span className="uiverse-notif-label">
+                  {isNotifBlocked ? 'Alerts Blocked' : 'Turn on Alerts'}
+                </span>
+              )}
+            </button>
           </div>
         </div>
       </header>
 
       {/* MAIN CONTENT AREA */}
-      <main className="wrap" style={{ paddingTop: '8px' }}>
-        {/* 1. HOME VIEW */}
+      <main className={route === 'home' ? 'wrap wrap-home' : 'wrap'} style={{ paddingTop: '8px' }}>
+        {/* 1. HOME VIEW (Pure Claimr Magazine Layout) */}
         {route === 'home' && (
-          <div>
-            {/* FULL-PAGE HERO: first screen of desktop site (100svh minus top bar) */}
-            <section className="full-hero">
-              {heroDeal ? (
-                <>
+          <div className="claimr-home-view">
+            {/* HERO FOLD (Takes full page on initial start) */}
+            <div className="home-hero-fold">
+              {/* HERO: The single best free game right now */}
+              {currentHero && (
+                <section className="hero" aria-label="Best free game right now">
                   <div>
-                    <div className="row" style={{ alignItems: 'center', gap: '6px', marginBottom: '12px' }}>
-                      <span className="m">{formatTypeBadge(heroDeal.type).label}</span>
-                      <span className="tag-sep">&middot;</span>
-                      <span className="m">
-                        {heroDeal.isEntryRequired || heroDeal.claimMethod === 'tasks'
-                          ? 'TASKS'
-                          : 'ONE-CLICK'}
-                      </span>
-                      <span className="tag-sep">&middot;</span>
-                      <StoreLogo store={heroDeal.platform || heroDeal.source} size={14} />
-                      <span className="m">{getStoreDisplayName(heroDeal.platform || heroDeal.source)}</span>
+                    {/* GREETING: Inside left text column, directly above tags, ~32-36px, white dimmer than title, normal weight, 40px space */}
+                    <div className="hero-greet">
+                      {getGreeting(userName)}
                     </div>
 
-                    <h1
-                      className="s"
-                      style={{
-                        fontSize: 'clamp(52px, 6.5vw, 96px)',
-                        lineHeight: 0.98,
-                        margin: '16px 0 20px',
-                        fontWeight: 700,
-                        letterSpacing: '-0.025em',
-                      }}
-                    >
-                      {cleanDisplayTitle(heroDeal.title)}
-                    </h1>
+                    {/* FRIENDLY META LINE (Category & Store, no one-click claim) */}
+                    <p className="meta" style={{ display: 'flex', alignItems: 'center', gap: '6px', margin: '0 0 8px', fontSize: '13px' }}>
+                      <span>{getStoreDisplayName(currentHero.platform || currentHero.source)}</span>
+                      <span style={{ color: 'var(--home-faint)' }}>&middot;</span>
+                      <span>{getFriendlyCategoryLabel(currentHero.type)}</span>
+                      {(currentHero.isEntryRequired || currentHero.claimMethod === 'tasks') && (
+                        <>
+                          <span style={{ color: 'var(--home-faint)' }}>&middot;</span>
+                          <b style={{ color: 'var(--home-amber)' }}>Tasks required</b>
+                        </>
+                      )}
+                    </p>
 
-                    <div className={isHot(heroDeal) ? 'hot' : ''}>
-                      <div className="cd" id="cd">
-                        {getCountdownParts(heroDeal).map(([val, label]) => (
-                          <div key={label}>
-                            <b>{String(val).padStart(2, '0')}</b>
-                            <span className="m">{label}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="bar">
-                        <i style={{ width: '42%' }}></i>
-                      </div>
+                    {/* GAME TITLE (Very large dominant title) */}
+                    <h2 className="title">{cleanDisplayTitle(currentHero.title)}</h2>
+
+                    {/* SHORT DESCRIPTION: 2 lines max, trimmed at sentence, dimmer color */}
+                    {heroDescription && (
+                      <p className="hero-desc">
+                        {heroDescription}
+                      </p>
+                    )}
+
+                    {/* STEAM RATING (Quiet, if available) */}
+                    {currentHero.steamRatingPercent ? (
+                      <p className="meta" style={{ margin: '0 0 14px', fontSize: '13px' }}>
+                        <span style={{ color: getScoreColor(currentHero.steamRatingPercent), fontWeight: 600 }}>
+                          {currentHero.steamRatingPercent}% positive
+                        </span>
+                        {currentHero.steamReviewCount ? ` on Steam (${currentHero.steamReviewCount.toLocaleString()} reviews)` : ' on Steam'}
+                      </p>
+                    ) : null}
+
+                    {/* LARGE COUNTDOWN DIGITS (Directly below title, only place time is shown) */}
+                    <DesktopHeroCountdown endDate={currentHero.endDate} />
+
+                    {/* PRICE HERO ELEMENT */}
+                    <div className="price" style={{ marginTop: currentHero.endDate ? '14px' : '8px' }}>
+                      {getCleanPrice(currentHero).original && (
+                        <s>{getCleanPrice(currentHero).original}</s>
+                      )}
+                      <strong>Free</strong>
                     </div>
 
-                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginTop: '28px' }}>
-                      <div style={{ fontSize: '20px' }}>
-                        {getCleanPrice(heroDeal).original ? (
-                          <>
-                            <span className="old">{getCleanPrice(heroDeal).original}</span>{' '}
-                            <span className="free shiny-text">&rarr; FREE</span>
-                          </>
-                        ) : (
-                          <span className="free shiny-text">FREE</span>
-                        )}
-                      </div>
-                      <div className="row" style={{ gap: '16px' }}>
+                    {/* ACTIONS */}
+                    <div className="actions">
+                      <button
+                        className="btn-claim"
+                        onClick={(e) => {
+                          triggerSpark(e);
+                          navigateTo('game', currentHero.id);
+                        }}
+                      >
+                        Claim now
+                      </button>
+                      {currentHero.giveawayUrl || currentHero.url || currentHero.storeUrl ? (
                         <a
-                          href={heroDeal.giveawayUrl || heroDeal.url || heroDeal.storeUrl || '#'}
+                          className="quiet"
+                          href={currentHero.giveawayUrl || currentHero.url || currentHero.storeUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="m"
-                          style={{ textDecoration: 'underline', cursor: 'pointer' }}
                         >
-                          Open giveaway ↗
+                          Open giveaway page
                         </a>
-                        <button
-                          className="btn"
-                          onClick={() => navigateTo('game', heroDeal.id)}
-                        >
-                          View
-                        </button>
-                      </div>
+                      ) : null}
                     </div>
                   </div>
 
-                  {/* HERO ARTWORK (Fills panel, fades into black, aligned with wrap) */}
+                  {/* COVER ART: Slow crossfade across screenshots, pause on hover */}
                   <div
-                    className="hero-art-container border-beam spotlight-card"
-                    onMouseMove={handleSpotlightMouseMove}
-                    style={{ cursor: 'pointer' }}
+                    className="cover"
                     onClick={(e) => {
                       triggerSpark(e);
-                      navigateTo('game', heroDeal.id);
+                      navigateTo('game', currentHero.id);
                     }}
+                    onMouseEnter={() => setIsHeroCoverHovered(true)}
+                    onMouseLeave={() => setIsHeroCoverHovered(false)}
+                    style={{ cursor: 'pointer' }}
                   >
-                    {heroDeal.resolvedImage || heroDeal.bannerImage || heroDeal.image ? (
-                      <>
-                        <img
-                          src={heroDeal.resolvedImage || heroDeal.bannerImage || heroDeal.image}
-                          alt={heroDeal.title}
-                          className="hero-art-image"
-                        />
-                        <div className="hero-art-gradient" />
-                      </>
-                    ) : (
-                      <div className="art-fallback">
-                        <StoreLogo store={heroDeal.platform || heroDeal.source} size={48} />
-                        <span className="art-fallback-title" style={{ fontSize: '22px' }}>
-                          {cleanDisplayTitle(heroDeal.title)}
-                        </span>
-                      </div>
+                    {heroImages.length > 0 && (
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          position: 'absolute',
+                          inset: '3% 5% 5%',
+                          backgroundImage: `url(${heroImages[heroImgIndex] || heroImages[0]})`,
+                          backgroundSize: 'cover',
+                          backgroundPosition: 'center',
+                          filter: 'blur(24px) saturate(1.2)',
+                          opacity: 0.22,
+                          zIndex: 0,
+                          borderRadius: '20px',
+                          pointerEvents: 'none',
+                          transition: 'background-image 0.5s ease-in-out',
+                        }}
+                      />
                     )}
+                    <div
+                      className="art"
+                      style={{
+                        zIndex: 1,
+                        backgroundColor: heroImages.length > 0 ? '#000000' : '#141416',
+                      }}
+                    >
+                      {heroImages.length > 0 && (
+                        <span className="hero-img-badge">
+                          {heroImgIndex === 0 ? 'Cover art' : `Screenshot ${heroImgIndex + 1} of ${heroImages.length}`}
+                        </span>
+                      )}
+                      {heroImages.length > 0 ? (
+                        heroImages.map((imgUrl, idx) => (
+                          <img
+                            key={imgUrl}
+                            src={imgUrl}
+                            alt={currentHero.title}
+                            className="cover-slide"
+                            style={{
+                              opacity: heroImages.length === 1 ? 1 : idx === heroImgIndex ? 1 : 0,
+                            }}
+                          />
+                        ))
+                      ) : (
+                        <div style={{ padding: '24px' }}>
+                          <StoreLogo store={currentHero.platform || currentHero.source} size={48} />
+                          <span style={{ fontSize: '14px', fontWeight: 600, color: '#EDEDEB', marginTop: '10px', display: 'block' }}>
+                            {cleanDisplayTitle(currentHero.title)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </>
-              ) : (
-                <div style={{ padding: '64px 0' }}>
-                  <h1 className="s" style={{ fontSize: '64px', fontWeight: 400 }}>
-                    All caught up
-                  </h1>
-                  <p style={{ color: 'var(--mu)' }}>Nothing unclaimed is ending soon.</p>
-                </div>
+                </section>
               )}
-            </section>
+            </div>
 
-            {/* EXTENSIBLE SECTIONS (from homeSections.tsx) */}
-            {HOME_SECTIONS.filter((s) => s.enabled).map((sec) => {
-              const Comp = sec.component;
-              return (
-                <Comp
-                  key={sec.id}
-                  activeDeals={activeDeals}
-                  claimedDeals={claimedDeals}
-                  heroDeal={heroDeal}
-                  topRatedDeals={topRatedDeals}
-                  endingSoonDeals={endingSoonDeals}
-                  primeHidden={primeHidden}
-                  onHidePrime={() => setPrimeHidden(true)}
-                  onNavigate={navigateTo}
-                  renderCard={renderCard}
-                />
-              );
-            })}
+            {/* UP NEXT ROW (Placed just above bottom bar, dynamically shows 1, 2, 3 or more upcoming games) */}
+            {upcomingGames.length > 0 && (
+              <div className="home-upcoming-wrapper">
+                <span className="home-upcoming-kicker">
+                  Upcoming ({upcomingGames.length})
+                </span>
+                <div className="home-upcoming-list">
+                  {upcomingGames.map((game, idx) => (
+                    <div
+                      key={game.deal?.id || `${game.title}_${idx}`}
+                      className="home-upcoming-row"
+                      onClick={(e) => {
+                        triggerSpark(e);
+                        if (game.deal) {
+                          navigateTo('game', game.deal.id);
+                        } else {
+                          const fallbackId = `epic_upcoming_${(game.title || 'game').toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+                          navigateTo('game', fallbackId);
+                        }
+                      }}
+                      style={{ cursor: 'pointer' }}
+                      title={`View details for ${game.title}`}
+                    >
+                      <div className="upcoming-left">
+                        {game.image ? (
+                          <img
+                            src={game.image}
+                            alt={game.title}
+                            className="upcoming-thumb"
+                          />
+                        ) : (
+                          <div className="upcoming-thumb-fallback">
+                            <StoreLogo store={game.store} size={18} />
+                          </div>
+                        )}
+                        <div className="upcoming-meta">
+                          <span className="upcoming-title">{game.title}</span>
+                          <div className="upcoming-sub">
+                            <span className="upcoming-store">{game.store}</span>
+                            <span className="upcoming-dot">&middot;</span>
+                            <span className="upcoming-price">
+                              {game.originalPrice && <s>{game.originalPrice}</s>}
+                              <strong>Free</strong>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="upcoming-right">
+                        <span className="upcoming-time-badge">{game.timeRemainingText}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* PINNED BOTTOM ROW: Prime Gaming (left), Feed (right) */}
+            <div className="home-bottom-row">
+              <button
+                className="small-btn"
+                onClick={() => navigateTo('prime')}
+              >
+                Prime Gaming &rarr;
+              </button>
+
+              <a
+                href="#feed"
+                className="home-feed-link"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateTo('feed');
+                }}
+              >
+                Browse all {homeActiveDeals.length} in Feed &rarr;
+              </a>
+            </div>
           </div>
         )}
 
@@ -1739,7 +2970,6 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                       }}
                     >
                       <div className="filter-left">
-                        <span className="filter-check">&#10003;</span>
                         <span>{typeKey}</span>
                       </div>
                       <span className="filter-count">{count}</span>
@@ -1766,7 +2996,6 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                       }}
                     >
                       <div className="filter-left">
-                        <span className="filter-check">&#10003;</span>
                         <span>{methodKey}</span>
                       </div>
                       <span className="filter-count">{count}</span>
@@ -1797,9 +3026,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 )}
                 {filteredStoresList.map((storeKey) => {
                   const on = filterStores.includes(storeKey);
-                  const count = activeDeals.filter((d) =>
-                    (d.platform || '').toLowerCase().includes(storeKey.toLowerCase())
-                  ).length;
+                  const count = activeDeals.filter((d) => matchesWebStoreFilter(d, storeKey)).length;
                   return (
                     <div
                       key={storeKey}
@@ -1811,7 +3038,6 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                       }}
                     >
                       <div className="filter-left">
-                        <span className="filter-check">&#10003;</span>
                         <StoreLogo store={storeKey} size={13} />
                         <span>{storeKey}</span>
                       </div>
@@ -1861,6 +3087,64 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
 
             {/* FEED MAIN GRID */}
             <div>
+              {/* DESKTOP PUSH NOTIFICATIONS BANNER ON FEED */}
+              {!hasNotifPermission && !isNotifBannerDismissed && (
+                <div
+                  className="rule"
+                  style={{
+                    alignItems: 'center',
+                    marginBottom: '16px',
+                    padding: '12px 16px',
+                    backgroundColor: 'var(--hl)',
+                    borderRadius: '8px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <div>
+                    <span style={{ fontWeight: 600, fontSize: '13px' }}>Browser Push Alerts</span>
+                    <br />
+                    <span className="m" style={{ color: bannerAlertMessage ? '#FF8A5B' : 'var(--mu)', fontSize: '12px' }}>
+                      {bannerAlertMessage || 'Receive instant push notifications the moment a high-value game drops.'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <a
+                      href={DISCORD_INVITE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn o"
+                      style={{ textDecoration: 'none', fontSize: '12px' }}
+                    >
+                      Discord &rarr;
+                    </a>
+                    <button
+                      className="btn"
+                      disabled={notifButtonState === 'enabling'}
+                      onClick={handleDesktopEnableNotifs}
+                    >
+                      {notifButtonState === 'enabling' ? 'Enabling...' : notifButtonState === 'enabled' ? 'Enabled' : 'Enable'}
+                    </button>
+                    <button
+                      onClick={handleDesktopDismissNotif}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--mu)',
+                        cursor: 'pointer',
+                        padding: '4px 8px',
+                        fontSize: '16px',
+                        lineHeight: '1',
+                      }}
+                      title="Dismiss"
+                      aria-label="Dismiss"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* ACTIVE FILTERS CHIP BAR */}
               {(filterTypes.length > 0 || filterMethods.length > 0 || filterStores.length > 0 || searchQuery) && (
                 <div className="active-filters-bar">
@@ -1937,12 +3221,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                       background: 'none',
                       border: 0,
                       cursor: 'pointer',
-                      color: sortOption === 'end' ? 'var(--tx)' : 'var(--mu)',
-                      borderBottom: sortOption === 'end' ? '1px solid var(--tx)' : '1px solid transparent',
+                      color: sortOption === 'new' ? 'var(--tx)' : 'var(--mu)',
+                      borderBottom: sortOption === 'new' ? '1px solid var(--tx)' : '1px solid transparent',
                     }}
-                    onClick={() => setSortOption('end')}
+                    onClick={() => setSortOption('new')}
                   >
-                    Ending soonest
+                    Newest
                   </button>
                   <button
                     className="m"
@@ -1950,12 +3234,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                       background: 'none',
                       border: 0,
                       cursor: 'pointer',
-                      color: sortOption === 'new' ? 'var(--tx)' : 'var(--mu)',
-                      borderBottom: sortOption === 'new' ? '1px solid var(--tx)' : '1px solid transparent',
+                      color: sortOption === 'end' ? 'var(--tx)' : 'var(--mu)',
+                      borderBottom: sortOption === 'end' ? '1px solid var(--tx)' : '1px solid transparent',
                     }}
-                    onClick={() => setSortOption('new')}
+                    onClick={() => setSortOption('end')}
                   >
-                    Newest
+                    Ending soonest
                   </button>
                   <button
                     className="m"
@@ -2040,37 +3324,6 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             <p style={{ color: 'var(--mu)', fontSize: '16px', margin: '0 0 28px' }}>
               New free games, as they go live.
             </p>
-
-            {/* DESKTOP PUSH NOTIFICATIONS BANNER */}
-            {!hasNotifPermission && (
-              <div
-                className="rule"
-                style={{
-                  alignItems: 'center',
-                  marginBottom: '24px',
-                  padding: '16px 20px',
-                  backgroundColor: 'var(--hl)',
-                  borderRadius: '8px',
-                }}
-              >
-                <div>
-                  <span style={{ fontWeight: 600 }}>Browser Push Alerts</span>
-                  <br />
-                  <span className="m" style={{ color: 'var(--mu)', fontSize: '12px' }}>
-                    Receive instant push notifications the moment a high-value game drops.
-                  </span>
-                </div>
-                <button
-                  className="btn"
-                  onClick={async () => {
-                    const granted = await requestNotificationPermissions();
-                    setHasNotifPermission(granted);
-                  }}
-                >
-                  Enable
-                </button>
-              </div>
-            )}
 
             {/* PLATFORM FILTER TABS (Underline text-tab style matching nav) */}
             <div
@@ -2229,7 +3482,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                   style={{ padding: '6px 14px', fontSize: '12px', fontWeight: 600 }}
                   onClick={handleSaveProfileName}
                 >
-                  {savedNameSuccess ? 'Saved ✓' : 'Save'}
+                  {savedNameSuccess ? 'Saved' : 'Save'}
                 </button>
               </div>
               <input
@@ -2245,6 +3498,26 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 style={{ marginTop: '6px' }}
               />
             </div>
+
+            {/* MOBILE APP VIEW TOGGLE (Moved from header navbar into settings) */}
+            {onSwitchToMobile && (
+              <div className="rule" style={{ alignItems: 'center', padding: '16px 0' }}>
+                <div>
+                  <span style={{ fontSize: '15px', fontWeight: 600 }}>Mobile App View</span>
+                  <div className="m" style={{ textTransform: 'none', letterSpacing: 0, font: "400 13px 'Plus Jakarta Sans', sans-serif", marginTop: '2px' }}>
+                    Switch to phone frame simulator layout
+                  </div>
+                </div>
+                <button
+                  onClick={onSwitchToMobile}
+                  className="btn o"
+                  style={{ padding: '8px 16px', fontSize: '13px', cursor: 'pointer' }}
+                  title="Switch to Mobile App View"
+                >
+                  Open Mobile View
+                </button>
+              </div>
+            )}
 
             {/* SECTION 2: PWA INSTALL & UPDATE ROWS */}
             {deferredInstallPrompt && (
@@ -2380,7 +3653,10 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                     className="sw"
                     role="switch"
                     aria-checked={isOn}
-                    onClick={() => setSettings((s: any) => ({ ...s, [storeKey]: !isOn }))}
+                    onClick={() => {
+                      const nextOn = !isOn;
+                      setSettings((s: any) => ({ ...s, [storeKey]: nextOn }));
+                    }}
                   >
                     <i></i>
                   </button>
@@ -2434,10 +3710,10 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             </div>
             <div className="rule" style={{ alignItems: 'center' }}>
               <span>
-                Anonymous usage count
+                Anonymous app metrics
                 <br />
                 <span className="m" style={{ textTransform: 'none', letterSpacing: 0, font: "400 13px 'Plus Jakarta Sans', sans-serif" }}>
-                  Sends a random ID and the Claimr version once a day. Nothing else.
+                  Shares basic in-app activity and version stats to help us fix bugs and improve giveaway tracking. Never includes personal data.
                 </span>
               </span>
               <button
@@ -2486,7 +3762,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                   }}
                   onClick={handleFeedbackSubmit}
                 >
-                  {feedbackSending ? 'Submitting...' : feedbackSubmitted ? 'Feedback sent ✓' : 'Submit'}
+                  {feedbackSending ? 'Submitting...' : feedbackSubmitted ? 'Feedback sent' : 'Submit'}
                 </button>
               </div>
             </div>
@@ -2537,11 +3813,11 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               <div>
                 <span style={{ fontSize: '15px', fontWeight: 600 }}>Join our Discord</span>
                 <div className="m" style={{ textTransform: 'none', letterSpacing: 0, font: "400 13px 'Plus Jakarta Sans', sans-serif" }}>
-                  Chat with other Claimr users and hear about drops early
+                  Instant #free-games drop bot + early alerts
                 </div>
               </div>
               <a
-                href="https://discord.gg/gMATmybhk5"
+                href={DISCORD_INVITE_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn o"
@@ -2586,7 +3862,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 &larr; Back
               </a>
             </div>
-            <section style={{ maxWidth: '640px', padding: '16px 0 56px' }}>
+            <section style={{ maxWidth: '640px', padding: '16px 0 32px' }}>
               <div className="row">
                 <span className="ic">P</span>
                 <span className="m" style={{ color: 'var(--tx)' }}>
@@ -2611,14 +3887,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 <span>Amazon Prime membership</span>
               </div>
 
-              <span className="m" style={{ display: 'block', margin: '28px 0 10px' }}>
-                Some of the games available now
-              </span>
-              <p style={{ margin: '0 0 6px', fontSize: '20px' }}>
-                Free PC games and in-game content rotate weekly.
-              </p>
-              <p style={{ color: 'var(--mu)', margin: '0 0 28px' }}>
-                Open Prime Gaming to see the full list.
+              <p style={{ color: 'var(--mu)', margin: '20px 0 24px', fontSize: '15px' }}>
+                Select a game below to view details and open its claim page, or browse everything on Prime Gaming.
               </p>
 
               <a
@@ -2630,6 +3900,23 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 Open Prime Gaming
               </a>
             </section>
+
+            <section style={{ paddingBottom: '64px' }}>
+              <span className="m" style={{ display: 'block', margin: '8px 0 18px' }}>
+                {primeGames.length > 0
+                  ? `Available with Prime (${primeGames.length})`
+                  : 'Currently free on Prime Gaming'}
+              </span>
+              {primeGames.length > 0 ? (
+                <div className="grid">
+                  {primeGames.map((g) => renderCard(g))}
+                </div>
+              ) : (
+                <p style={{ color: 'var(--mu)', margin: 0, fontSize: '15px' }}>
+                  Free PC games and in-game content rotate weekly. Open Prime Gaming to see the full list.
+                </p>
+              )}
+            </section>
           </div>
         )}
 
@@ -2640,14 +3927,14 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               <div>
                 <div style={{ paddingTop: '36px', paddingBottom: '12px' }}>
                   <a
-                    href="#feed"
+                    href={`#${gameOriginRoute}`}
                     className="m"
                     onClick={(e) => {
                       e.preventDefault();
-                      navigateTo('feed');
+                      navigateTo(gameOriginRoute);
                     }}
                   >
-                    &larr; Back to feed
+                    &larr; Back to {gameOriginRoute === 'home' ? 'Home' : gameOriginRoute === 'vault' ? 'Vault' : gameOriginRoute === 'prime' ? 'Prime Gaming' : 'Feed'}
                   </a>
                 </div>
                 {((!!game.is18Plus || !!game.isNsfw) && !dealsStore.is18PlusRevealed(game.id) && !alwaysShow18Plus) ? (
@@ -2718,132 +4005,177 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                 <section className="cols">
                   {/* LEFT: ARTWORK, VIDEO TRAILER & REAL SCREENSHOTS, PROSE */}
                   <div style={{ minWidth: 0 }}>
-                    <div className="art" style={{ aspectRatio: '16/9', width: '100%', overflow: 'hidden' }}>
-                      {game.resolvedImage || game.bannerImage || game.image ? (
-                        <img
-                          src={game.resolvedImage || game.bannerImage || game.image}
-                          alt={game.title}
+                    {(() => {
+                      const coverImgSrc = game.resolvedImage || game.bannerImage || game.image;
+                      return (
+                        <div
                           style={{
+                            position: 'relative',
+                            aspectRatio: '16/9',
                             width: '100%',
-                            height: '100%',
-                            objectFit: 'cover',
-                            display: 'block',
+                            borderRadius: '12px',
+                            overflow: 'hidden',
+                            border: '1px solid var(--hl)',
+                            backgroundColor: '#09090B',
                           }}
-                        />
-                      ) : (
-                        <div className="art-fallback">
-                          <StoreLogo store={game.platform || game.source} size={48} />
-                          <span className="art-fallback-title" style={{ fontSize: '20px' }}>
-                            {cleanDisplayTitle(game.title)}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* MEDIA STRIP */}
-                    <div style={{ marginTop: '20px', marginBottom: '8px', width: '100%' }}>
-                      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                        <span className="m">Media & Screenshots</span>
-                        <div className="row" style={{ gap: '6px' }}>
-                          <button
-                            type="button"
-                            className="btn o"
-                            style={{ padding: '4px 10px', fontSize: '14px', lineHeight: 1 }}
-                            onClick={() => {
-                              const el = document.getElementById('media-strip-scroll');
-                              if (el) el.scrollBy({ left: -260, behavior: 'smooth' });
-                            }}
-                            title="Scroll left"
-                          >
-                            ‹
-                          </button>
-                          <button
-                            type="button"
-                            className="btn o"
-                            style={{ padding: '4px 10px', fontSize: '14px', lineHeight: 1 }}
-                            onClick={() => {
-                              const el = document.getElementById('media-strip-scroll');
-                              if (el) el.scrollBy({ left: 260, behavior: 'smooth' });
-                            }}
-                            title="Scroll right"
-                          >
-                            ›
-                          </button>
-                        </div>
-                      </div>
-                      <div id="media-strip-scroll" className="media">
-                        {/* Trailer tile */}
-                        {gameTrailer && gameTrailer.url ? (
-                          <div
-                            className="tile v dock-zoom"
-                            onClick={() => {
-                              setFullscreenTrailerUrl(gameTrailer.url);
-                            }}
-                            title="Play official trailer in fullscreen"
-                          >
+                        >
+                          {coverImgSrc ? (
                             <img
-                              src={gameTrailer.thumbnail || game.resolvedImage || game.bannerImage || game.image}
-                              alt="Trailer thumbnail"
-                              style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.7 }}
-                            />
-                            <span className="pl">&#9654; Trailer</span>
-                          </div>
-                        ) : null}
-
-                        {/* Screenshot tiles */}
-                        {gameScreenshots.map((item: any, idx: number) => {
-                          const sUrl = typeof item === 'string' ? item : (item?.path_thumbnail || item?.path_full || '');
-                          if (!sUrl) return null;
-                          return (
-                            <div
-                              key={idx}
-                              className="tile dock-zoom"
-                              onClick={() => {
-                                setLightboxImageIndex(idx);
-                                setLightboxZoom(1);
+                              src={coverImgSrc}
+                              alt={game.title}
+                              style={{
+                                width: '100%',
+                                height: '100%',
+                                objectFit: 'cover',
+                                objectPosition: 'center',
+                                display: 'block',
                               }}
+                            />
+                          ) : (
+                            <div className="art-fallback">
+                              <StoreLogo store={game.platform || game.source} size={48} />
+                              <span className="art-fallback-title" style={{ fontSize: '20px' }}>
+                                {cleanDisplayTitle(game.title)}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* MEDIA STRIP (Only shown when trailer or screenshots actually exist) */}
+                    {Boolean((gameTrailer && gameTrailer.url) || (gameScreenshots && gameScreenshots.length > 0)) && (
+                      <div style={{ marginTop: '16px', marginBottom: '8px', width: '100%' }}>
+                        <div id="media-strip-scroll" className="media">
+                          {/* Trailer tile */}
+                          {gameTrailer && gameTrailer.url ? (
+                            <div
+                              className="tile v dock-zoom"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                backgroundColor: '#0A0A0C',
+                              }}
+                              onClick={() => {
+                                setFullscreenTrailerUrl(gameTrailer.url);
+                              }}
+                              title="Play official trailer in fullscreen"
                             >
                               <img
-                                src={sUrl}
-                                alt={`screenshot ${idx + 1}`}
-                                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                src={gameTrailer.thumbnail || game.resolvedImage || game.bannerImage || game.image}
+                                alt="Trailer thumbnail"
+                                style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'center', opacity: 0.8 }}
                               />
+                              <span className="pl">&#9654; Trailer</span>
                             </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+                          ) : null}
 
-                    {/* HOW TO CLAIM */}
-                    {game.instructions ? (
-                      <div style={{ marginTop: '28px' }}>
-                        <span className="m" style={{ display: 'block', marginBottom: '8px' }}>
-                          How to claim
+                          {/* Screenshot tiles */}
+                          {gameScreenshots.map((item: any, idx: number) => {
+                            const sUrl = typeof item === 'string' ? item : (item?.path_thumbnail || item?.path_full || '');
+                            if (!sUrl) return null;
+                            return (
+                              <div
+                                key={idx}
+                                className="tile dock-zoom"
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  backgroundColor: '#0A0A0C',
+                                }}
+                                onClick={() => {
+                                  setLightboxImageIndex(idx);
+                                  setLightboxZoom(1);
+                                }}
+                              >
+                                <img
+                                  src={sUrl}
+                                  alt={`screenshot ${idx + 1}`}
+                                  style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'center', display: 'block' }}
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* QUICK TAKE */}
+                    {game.quickTake && !/^(?:claim|grab|get|download)\b.*\bfree\b.*(?:limited\s*time|while\s*it\s*lasts|before\s*it\s*(?:expires|ends))?\.?$/i.test(game.quickTake.trim()) ? (
+                      <div
+                        style={{
+                          marginTop: Boolean((gameTrailer && gameTrailer.url) || (gameScreenshots && gameScreenshots.length > 0)) ? '24px' : '18px',
+                          padding: '12px 14px',
+                          borderRadius: '10px',
+                          border: '1px solid rgba(255,255,255,0.08)',
+                          background: 'rgba(255,255,255,0.03)',
+                        }}
+                      >
+                        <span className="m" style={{ display: 'block', marginBottom: '6px' }}>
+                          Quick take
                         </span>
-                        <p className="detail-prose" style={{ color: 'var(--tx)', whiteSpace: 'pre-line' }}>
-                          {cleanFormatting(game.instructions)}
+                        <p className="detail-prose" style={{ margin: 0, color: '#EDEDEB', fontSize: '14px', lineHeight: 1.5 }}>
+                          {cleanFormatting(game.quickTake)}
                         </p>
                       </div>
                     ) : null}
 
                     {/* ABOUT THIS GAME */}
-                    {game.description || game.aboutGame ? (
-                      <div style={{ marginTop: '28px' }}>
+                    <div style={{ marginTop: (game.quickTake && !/^(?:claim|grab|get|download)\b.*\bfree\b.*(?:limited\s*time|while\s*it\s*lasts|before\s*it\s*(?:expires|ends))?\.?$/i.test(game.quickTake.trim())) ? '22px' : (Boolean((gameTrailer && gameTrailer.url) || (gameScreenshots && gameScreenshots.length > 0)) ? '28px' : '22px') }}>
+                      <span className="m" style={{ display: 'block', marginBottom: '8px' }}>
+                        About this game
+                      </span>
+                      <p className="detail-prose" style={{ color: '#B0B0B8', whiteSpace: 'pre-line', lineHeight: 1.65, fontSize: '15px' }}>
+                        {cleanFormatting(
+                          game.aboutGame ||
+                          game.steamDescription ||
+                          game.description ||
+                          `${cleanDisplayTitle(game.title)} is currently available for free claim on ${getStoreDisplayName(game.platform || game.source)}. Add it to your collection before the promotion concludes.`
+                        )}
+                      </p>
+                    </div>
+
+                    {/* HOW TO CLAIM */}
+                    {(game.claimSteps && game.claimSteps.length > 0) || game.instructions ? (
+                      <div style={{ marginTop: '24px' }}>
                         <span className="m" style={{ display: 'block', marginBottom: '8px' }}>
-                          About this game
+                          How to claim
                         </span>
-                        <p className="detail-prose" style={{ color: '#B0B0B8', whiteSpace: 'pre-line', lineHeight: 1.65, fontSize: '15px' }}>
-                          {cleanFormatting(game.description || game.aboutGame || '')}
-                        </p>
+                        {game.claimSteps && game.claimSteps.length > 0 && !(game as any).isCustomAdmin ? (
+                          <ol style={{ margin: 0, paddingLeft: '18px', color: 'var(--tx)', lineHeight: 1.65, fontSize: '14.5px' }}>
+                            {game.claimSteps.map((step, i) => (
+                              <li key={i} style={{ marginBottom: '4px' }}>
+                                {cleanFormatting(step)}
+                              </li>
+                            ))}
+                          </ol>
+                        ) : (
+                          <p className="detail-prose" style={{ color: 'var(--tx)', whiteSpace: 'pre-line' }}>
+                            {cleanFormatting(game.instructions || '')}
+                          </p>
+                        )}
                       </div>
                     ) : null}
                   </div>
 
-                  {/* RIGHT COLUMN: TAGS, TITLE, COUNTDOWN, PRICE, CLAIM BUTTON (Above Fold) */}
-                  <aside style={{ minWidth: 0 }}>
+                  {/* RIGHT COLUMN: TAGS, TITLE, RATING, COUNTDOWN, PRICE, CLAIM BUTTON (Above Fold, Sticky) */}
+                  <aside className="detail-aside">
+                    {/* TAG LINE (Content type only shown if NOT a regular game) */}
                     <div className="row" style={{ gap: '6px', alignItems: 'center', marginBottom: '12px' }}>
-                      <span className="m">{formatTypeBadge(game.type).label}</span>
-                      <span className="tag-sep">&middot;</span>
+                      {(game.id.startsWith('epic_upcoming_') || (game.createdAt && game.createdAt > Date.now())) && (
+                        <>
+                          <span className="m" style={{ color: '#F59E0B', fontWeight: 700 }}>UPCOMING</span>
+                          <span className="tag-sep">&middot;</span>
+                        </>
+                      )}
+                      {formatTypeBadge(game.type).label !== 'GAME' && (
+                        <>
+                          <span className="m">{formatTypeBadge(game.type).label}</span>
+                          <span className="tag-sep">&middot;</span>
+                        </>
+                      )}
                       <span className="m">
                         {game.isEntryRequired || game.claimMethod === 'tasks' ? 'TASKS' : 'ONE-CLICK'}
                       </span>
@@ -2858,82 +4190,250 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                         fontSize: 'clamp(32px, 3.5vw, 44px)',
                         fontWeight: 700,
                         lineHeight: 1.1,
-                        margin: '0 0 16px',
+                        margin: '0 0 10px',
                         letterSpacing: '-0.02em',
                       }}
                     >
                       {cleanDisplayTitle(game.title)}
                     </h1>
 
-                    {game.endDate ? (
-                      <div className={isHot(game) ? 'hot' : ''}>
-                        <div className="cd" style={{ gap: '24px', margin: '14px 0' }}>
-                          {getCountdownParts(game).map(([val, label]) => (
-                            <div key={label}>
-                              <b style={{ fontSize: '44px' }}>{String(val).padStart(2, '0')}</b>
-                              <span className="m">{label}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ) : (
-                      <div style={{ margin: '14px 0' }}>
-                        <span className="m" style={{ color: 'var(--tx)', fontSize: '13px' }}>Permanent drop &middot; Keep forever</span>
-                      </div>
+                    {/* RATING: Plain text under title, unboxed, not clickable, reviews same size as % */}
+                    {(() => {
+                      const effectiveSteam = typeof game.steamRatingPercent === 'number' && game.steamRatingPercent > 0 ? game.steamRatingPercent : null;
+                      const reviewDesc = cleanReviewScoreLabel(game.reviewScore, effectiveSteam) ?? null;
+                      const hasSteam = effectiveSteam !== null || reviewDesc !== null;
+
+                      if (hasSteam) {
+                        return (
+                          <div style={{ margin: '0 0 18px', fontSize: '14px', color: 'var(--mu)', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ color: getScoreColor(effectiveSteam || 80), fontWeight: 600 }}>
+                              {effectiveSteam !== null ? `${effectiveSteam}% positive` : reviewDesc}
+                            </span>
+                            {game.steamReviewCount ? (
+                              <>
+                                <span style={{ color: 'var(--bd)' }}>&middot;</span>
+                                <span>{game.steamReviewCount.toLocaleString()} reviews on Steam</span>
+                              </>
+                            ) : null}
+                          </div>
+                        );
+                      }
+
+                      if (game.metacriticScore && game.metacriticScore > 0) {
+                        return (
+                          <div style={{ margin: '0 0 18px', fontSize: '14px', color: 'var(--mu)', textAlign: 'left' }}>
+                            <span style={{ color: getScoreColor(game.metacriticScore), fontWeight: 600 }}>
+                              {game.metacriticScore}/100 Metascore
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      return null;
+                    })()}
+
+                    {/* COUNTDOWN (if active promotion has an end date, or upcoming promotion has start date) */}
+                    {(game.endDate || (game.createdAt && game.createdAt > Date.now())) && (
+                      <DesktopDetailCountdown endDate={game.endDate} createdAt={game.createdAt} isHot={isHot(game)} />
                     )}
 
-                    <div style={{ fontSize: '20px', margin: '16px 0 20px' }}>
-                      {getCleanPrice(game).original ? (
-                        <>
-                          <span className="old">{getCleanPrice(game).original}</span>{' '}
-                          <span className="free shiny-text">&rarr; FREE</span>
-                        </>
-                      ) : (
-                        <span className="free shiny-text">FREE</span>
-                      )}
-                    </div>
-
-                    {/* PROMINENT CLAIM ACTION BUTTON(S) */}
+                    {/* PRICE HERO ELEMENT (Strongest element in panel, #10B981, original struck through, quiet sentence only if paid before) */}
                     {(() => {
-                      const epicMobile = (game.androidUrl && game.iosUrl)
-                        ? { androidUrl: game.androidUrl, iosUrl: game.iosUrl }
-                        : resolveEpicMobileUrls(game.title, game.giveawayUrl || game.url, (game.instructions || '') + ' ' + (game.description || ''), game.platform);
+                      const cleanPrice = getCleanPrice(game);
+                      const hasOldPrice = Boolean(
+                        cleanPrice.original &&
+                        cleanPrice.original !== 'Free' &&
+                        cleanPrice.original !== 'FREE' &&
+                        cleanPrice.original !== 'N/A'
+                      );
+
+                      return (
+                        <div style={{ margin: '18px 0 24px' }}>
+                          <div style={{ display: 'flex', alignItems: 'baseline', gap: '14px', flexWrap: 'wrap' }}>
+                            <span
+                              style={{
+                                fontSize: 'clamp(36px, 4vw, 44px)',
+                                fontWeight: 800,
+                                color: '#10B981',
+                                letterSpacing: '-0.02em',
+                                lineHeight: 1,
+                              }}
+                            >
+                              FREE
+                            </span>
+                            {hasOldPrice && (
+                              <span
+                                style={{
+                                  fontSize: '20px',
+                                  color: 'var(--mu)',
+                                  textDecoration: 'line-through',
+                                  fontWeight: 400,
+                                }}
+                              >
+                                {cleanPrice.original}
+                              </span>
+                            )}
+                          </div>
+                          {hasOldPrice && (
+                            <p style={{ margin: '6px 0 0', fontSize: '13px', color: 'var(--mu)', fontWeight: 400, lineHeight: 1.4 }}>
+                              Keep forever in your library when claimed during this promotion.
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* PROMINENT CLAIM ACTION BUTTON(S) + SMALL STORE TEXT LINK BELOW */}
+                    {(() => {
+                      const isMobileEpic = isEpicMobileDeal(game);
+                      const epicMobile = isMobileEpic
+                        ? ((game.androidUrl && game.iosUrl)
+                            ? { androidUrl: game.androidUrl, iosUrl: game.iosUrl }
+                            : resolveEpicMobileUrls(game.title, game.giveawayUrl || game.url, (game.instructions || '') + ' ' + (game.description || ''), game.platform))
+                        : null;
 
                       if (epicMobile?.androidUrl && epicMobile?.iosUrl) {
                         return (
-                          <div style={{ display: 'flex', gap: '10px', margin: '20px 0 28px' }}>
-                            <a
-                              href={epicMobile.androidUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="btn"
-                              style={{ flex: 1, padding: '16px 18px', fontSize: '14px', fontWeight: 700 }}
-                              onClick={(e) => {
-                                triggerSpark(e, '#FFD700', 'loot');
-                                setPendingClaimDealId(game.id);
-                              }}
-                            >
-                              Claim (Android) ↗
-                            </a>
-                            <a
-                              href={epicMobile.iosUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="btn g"
-                              style={{ flex: 1, padding: '16px 18px', fontSize: '14px', fontWeight: 700 }}
-                              onClick={(e) => {
-                                triggerSpark(e, '#FFD700', 'loot');
-                                setPendingClaimDealId(game.id);
-                              }}
-                            >
-                              Claim (iOS) ↗
-                            </a>
+                          <div style={{ margin: '20px 0 28px' }}>
+                            {isClaimed(game.id) ? (
+                              <div style={{ display: 'flex', gap: '10px' }}>
+                                <a
+                                  href={epicMobile.androidUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn"
+                                  style={{ flex: 1, padding: '16px 18px', fontSize: '14px', fontWeight: 700, background: '#ffffff', color: '#000000', textDecoration: 'none', textAlign: 'center' }}
+                                  onClick={(e) => triggerSpark(e, '#C084FC', 'loot')}
+                                >
+                                  Claimed (Android)
+                                </a>
+                                <a
+                                  href={epicMobile.iosUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn"
+                                  style={{ flex: 1, padding: '16px 18px', fontSize: '14px', fontWeight: 700, background: '#ffffff', color: '#000000', textDecoration: 'none', textAlign: 'center' }}
+                                  onClick={(e) => triggerSpark(e, '#C084FC', 'loot')}
+                                >
+                                  Claimed (iOS)
+                                </a>
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', gap: '10px' }}>
+                                <a
+                                  href={epicMobile.androidUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn"
+                                  style={{ flex: 1, padding: '16px 18px', fontSize: '14px', fontWeight: 700, background: '#ffffff', color: '#000000', textDecoration: 'none', textAlign: 'center' }}
+                                  onClick={(e) => {
+                                    triggerSpark(e, '#FFD700', 'loot');
+                                    setPendingClaimDealId(game.id);
+                                  }}
+                                >
+                                  Claim (Android)
+                                </a>
+                                <a
+                                  href={epicMobile.iosUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn"
+                                  style={{ flex: 1, padding: '16px 18px', fontSize: '14px', fontWeight: 700, background: '#ffffff', color: '#000000', textDecoration: 'none', textAlign: 'center' }}
+                                  onClick={(e) => {
+                                    triggerSpark(e, '#FFD700', 'loot');
+                                    setPendingClaimDealId(game.id);
+                                  }}
+                                >
+                                  Claim (iOS)
+                                </a>
+                              </div>
+                            )}
+
+                            {/* Minimalist Manual Claim / Unclaim Action */}
+                            <div style={{ textAlign: 'center', marginTop: '14px' }}>
+                              {isClaimed(game.id) ? (
+                                <span style={{ fontSize: '13px', color: 'var(--mu)' }}>
+                                  Claimed &middot;{' '}
+                                  <button
+                                    type="button"
+                                    style={{
+                                      background: 'none',
+                                      border: 'none',
+                                      padding: 0,
+                                      color: 'var(--tx)',
+                                      fontSize: '13px',
+                                      fontWeight: 600,
+                                      textDecoration: 'underline',
+                                      cursor: 'pointer',
+                                      transition: 'color 0.15s ease',
+                                    }}
+                                    onMouseEnter={(e) => (e.currentTarget.style.color = '#EF4444')}
+                                    onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--tx)')}
+                                    onClick={async (e) => {
+                                      triggerSpark(e, '#EF4444', 'loot');
+                                      await dealsStore.unclaimDeal(game.id, game.title);
+                                    }}
+                                  >
+                                    Undo
+                                  </button>
+                                </span>
+                              ) : (
+                                <span style={{ fontSize: '13px', color: 'var(--mu)' }}>
+                                  Already claimed?{' '}
+                                  <button
+                                    type="button"
+                                    style={{
+                                      background: 'none',
+                                      border: 'none',
+                                      padding: 0,
+                                      color: 'var(--tx)',
+                                      fontSize: '13px',
+                                      fontWeight: 600,
+                                      textDecoration: 'underline',
+                                      cursor: 'pointer',
+                                      transition: 'color 0.15s ease',
+                                    }}
+                                    onMouseEnter={(e) => (e.currentTarget.style.color = '#10B981')}
+                                    onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--tx)')}
+                                    onClick={async (e) => {
+                                      triggerSpark(e, '#10B981', 'loot');
+                                      await dealsStore.claimDeal(game);
+                                    }}
+                                  >
+                                    Mark as claimed
+                                  </button>
+                                </span>
+                              )}
+                            </div>
                           </div>
                         );
                       }
 
                       const rawDetailUrl = game.giveawayUrl || game.storeUrl || game.url || '#';
                       const detailClaimUrl = rawDetailUrl && rawDetailUrl !== '#' && !rawDetailUrl.startsWith('http') ? `https://${rawDetailUrl}` : rawDetailUrl;
+                      const isUpcoming = Boolean(game.id.startsWith('epic_upcoming_') || (game.createdAt && game.createdAt > Date.now()));
+
+                      if (isUpcoming) {
+                        return (
+                          <div style={{ margin: '20px 0 28px' }}>
+                            <a
+                              href={detailClaimUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="btn"
+                              style={{ display: 'block', width: '100%', padding: '16px 24px', fontSize: '15px', fontWeight: 700, textDecoration: 'none', textAlign: 'center', background: '#ffffff', color: '#000000' }}
+                              onClick={(e) => triggerSpark(e, '#FFD700', 'loot')}
+                            >
+                              Starts Soon &middot; Preview on {getStoreDisplayName(game.platform || game.source)} &rarr;
+                            </a>
+                            <div style={{ textAlign: 'center', marginTop: '12px' }}>
+                              <span style={{ fontSize: '12px', color: 'var(--mu)' }}>
+                                This game will become free to keep forever once the countdown reaches zero.
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      }
 
                       return (
                         <div style={{ margin: '20px 0 28px' }}>
@@ -2942,13 +4442,11 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                               href={detailClaimUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="btn o"
-                              style={{ display: 'block', width: '100%', padding: '16px 24px', fontSize: '15px', fontWeight: 600, textDecoration: 'none' }}
-                              onClick={(e) => {
-                                triggerSpark(e, '#00D2A0', 'loot');
-                              }}
+                              className="btn"
+                              style={{ display: 'block', width: '100%', padding: '16px 24px', fontSize: '15px', fontWeight: 700, textDecoration: 'none', textAlign: 'center', background: '#ffffff', color: '#000000' }}
+                              onClick={(e) => triggerSpark(e, '#C084FC', 'loot')}
                             >
-                              Claimed &#10003;
+                              Claimed
                             </a>
                           ) : (
                             <a
@@ -2956,29 +4454,107 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                               target="_blank"
                               rel="noopener noreferrer"
                               className="btn"
-                              style={{ display: 'block', width: '100%', padding: '16px 24px', fontSize: '15px', fontWeight: 700, textDecoration: 'none' }}
+                              style={{ display: 'block', width: '100%', padding: '16px 24px', fontSize: '15px', fontWeight: 700, textDecoration: 'none', textAlign: 'center', background: '#ffffff', color: '#000000' }}
                               onClick={(e) => {
                                 triggerSpark(e, '#FFD700', 'loot');
                                 setPendingClaimDealId(game.id);
                               }}
                             >
                               {game.isEntryRequired || game.claimMethod === 'tasks'
-                                ? 'Enter Giveaway ↗'
-                                : `Claim on ${getStoreDisplayName(game.platform || game.source)} ↗`}
+                                ? 'Enter Giveaway'
+                                : `Claim on ${getStoreDisplayName(game.platform || game.source)}`}
                             </a>
+                          )}
+
+                          {/* Minimalist Manual Claim / Unclaim Action */}
+                          <div style={{ textAlign: 'center', marginTop: '14px' }}>
+                            {isClaimed(game.id) ? (
+                              <div>
+                                <span style={{ fontSize: '13px', color: 'var(--mu)' }}>
+                                  Claimed &middot;{' '}
+                                  <button
+                                    type="button"
+                                    style={{
+                                      background: 'none',
+                                      border: 'none',
+                                      padding: 0,
+                                      color: 'var(--tx)',
+                                      fontSize: '13px',
+                                      fontWeight: 600,
+                                      textDecoration: 'underline',
+                                      cursor: 'pointer',
+                                      transition: 'color 0.15s ease',
+                                    }}
+                                    onMouseEnter={(e) => (e.currentTarget.style.color = '#EF4444')}
+                                    onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--tx)')}
+                                    onClick={async (e) => {
+                                      triggerSpark(e, '#EF4444', 'loot');
+                                      await dealsStore.unclaimDeal(game.id, game.title);
+                                    }}
+                                  >
+                                    Undo
+                                  </button>
+                                </span>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: '13px', color: 'var(--mu)' }}>
+                                Already claimed?{' '}
+                                <button
+                                  type="button"
+                                  style={{
+                                    background: 'none',
+                                    border: 'none',
+                                    padding: 0,
+                                    color: 'var(--tx)',
+                                    fontSize: '13px',
+                                    fontWeight: 600,
+                                    textDecoration: 'underline',
+                                    cursor: 'pointer',
+                                    transition: 'color 0.15s ease',
+                                  }}
+                                  onMouseEnter={(e) => (e.currentTarget.style.color = '#10B981')}
+                                  onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--tx)')}
+                                  onClick={async (e) => {
+                                    triggerSpark(e, '#10B981', 'loot');
+                                    await dealsStore.claimDeal(game);
+                                  }}
+                                >
+                                  Mark as claimed
+                                </button>
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Secondary store link with Steam icon and no arrow */}
+                          {game.steamUrl && (
+                            <div style={{ textAlign: 'center', marginTop: '12px' }}>
+                              <a
+                                href={game.steamUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                style={{
+                                  fontSize: '13px',
+                                  color: 'var(--mu)',
+                                  textDecoration: 'none',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  transition: 'color var(--ma-fast) ease',
+                                }}
+                                onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--tx)')}
+                                onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mu)')}
+                              >
+                                <StoreLogo store="steam" size={13} />
+                                <span>View on Steam</span>
+                              </a>
+                            </div>
                           )}
                         </div>
                       );
                     })()}
 
-                    {/* STATS STRIP: Metacritic, Steam, Playtime, Claimed */}
+                    {/* STATS STRIP: Metacritic (if no Steam), Playtime, Claimed, Keys */}
                     {(() => {
-                      const effectiveMetacritic = game.metacriticScore;
-                      const hasMetacritic = typeof effectiveMetacritic === 'number' && effectiveMetacritic > 0;
-
-                      const effectiveSteam = game.steamRatingPercent;
-                      const hasSteam = typeof effectiveSteam === 'number' && effectiveSteam > 0;
-
                       const effectivePlaytime = game.playtimeFormatted || desktopPlaytime;
                       const hasPlaytime = !!effectivePlaytime;
 
@@ -2989,33 +4565,10 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                         id: string;
                         value: string;
                         label: string;
-                        subLabel?: string;
+                        subLabel?: React.ReactNode;
                         color?: string;
                         glassText: string;
                       }> = [];
-
-                      if (hasMetacritic) {
-                        const mColor = getScoreColor(effectiveMetacritic);
-                        statMetrics.push({
-                          id: 'metacritic',
-                          value: String(effectiveMetacritic),
-                          label: 'Metascore',
-                          color: mColor,
-                          glassText: `Metacritic Score: ${effectiveMetacritic}/100`,
-                        });
-                      }
-
-                      if (hasSteam) {
-                        const sColor = getScoreColor(effectiveSteam);
-                        statMetrics.push({
-                          id: 'steam',
-                          value: `${effectiveSteam}%`,
-                          label: 'Steam Rating',
-                          subLabel: game.steamReviewCount ? `${game.steamReviewCount.toLocaleString()} reviews` : undefined,
-                          color: sColor,
-                          glassText: `Steam: ${effectiveSteam}% Positive${game.steamReviewCount ? ` (${game.steamReviewCount.toLocaleString()} reviews)` : ''}`,
-                        });
-                      }
 
                       if (hasPlaytime) {
                         statMetrics.push({
@@ -3032,6 +4585,34 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                           value: claimedCount.toLocaleString(),
                           label: 'Claimed',
                           glassText: `${claimedCount.toLocaleString()} gamers claimed this drop`,
+                        });
+                      }
+
+                      if (typeof game.remainingKeys === 'number' && game.remainingKeys > 0) {
+                        const sub = game.requiredArp ? (
+                          <>
+                            <span style={{ color: '#A855F7' }}>{game.requiredArp} ARP</span> required{game.requiredTier ? ` · ${game.requiredTier}` : ''}
+                          </>
+                        ) : game.requiredTier ? (
+                          game.requiredTier
+                        ) : undefined;
+
+                        statMetrics.push({
+                          id: 'keys',
+                          value: game.remainingKeys.toLocaleString(),
+                          label: 'Keys Left',
+                          subLabel: sub,
+                          color: '#F59E0B',
+                          glassText: `${game.remainingKeys.toLocaleString()} keys remaining${game.requiredArp ? ` (${game.requiredArp} ARP required)` : ''}`,
+                        });
+                      } else if (game.requiredArp) {
+                        statMetrics.push({
+                          id: 'arp',
+                          value: `${game.requiredArp} ARP`,
+                          label: 'Requirement',
+                          subLabel: game.requiredTier || 'Arena Reward Points',
+                          color: '#A855F7',
+                          glassText: `Requires redeeming ${game.requiredArp} ARP to claim a key`,
                         });
                       }
 
@@ -3103,7 +4684,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                                 {item.label}
                               </span>
                               {item.subLabel && (
-                                <span className="m" style={{ color: 'var(--mu)', fontSize: '10px', textTransform: 'none', letterSpacing: 0, marginTop: '2px', display: 'block' }}>
+                                <span className="m" style={{ color: 'var(--mu)', fontSize: '9px', textTransform: 'none', letterSpacing: 0, marginTop: '2px', display: 'block' }}>
                                   {item.subLabel}
                                 </span>
                               )}
@@ -3113,59 +4694,47 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                       );
                     })()}
 
-                    {/* SECONDARY LINKS */}
-                    {game.steamUrl && (
-                      <div className="row" style={{ gap: '14px', marginBottom: '28px' }}>
-                        <a
-                          href={game.steamUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn o"
-                          style={{ flex: 1, padding: '10px 14px', fontSize: '13px' }}
-                        >
-                          Steam Page ↗
-                        </a>
-                      </div>
-                    )}
-
-                    {/* METADATA RULES */}
-                    {game.metacriticScore && game.metacriticScore > 0 ? (
-                      <div className="rule">
-                        <span className="m">Metacritic</span>
-                        <span style={{ color: getScoreColor(game.metacriticScore), fontWeight: 700 }}>
-                          {game.metacriticScore}/100
-                        </span>
-                      </div>
-                    ) : null}
-                    {game.developer && (
-                      <div className="rule">
-                        <span className="m">Developer</span>
-                        <span>{game.developer}</span>
-                      </div>
-                    )}
-                    {game.publisher && game.publisher !== game.developer && (
-                      <div className="rule">
-                        <span className="m">Publisher</span>
-                        <span>{game.publisher}</span>
-                      </div>
-                    )}
-                    {game.releaseDate && (
-                      <div className="rule">
-                        <span className="m">Release date</span>
-                        <span>{game.releaseDate}</span>
-                      </div>
-                    )}
-                    {game.genres && game.genres.length > 0 && (
-                      <div className="rule">
-                        <span className="m">Genres</span>
-                        <span>{game.genres.join(', ')}</span>
-                      </div>
-                    )}
-                    {(game.playtimeFormatted || desktopPlaytime) && (
-                      <div style={{ marginTop: '16px', fontFamily: 'monospace', fontSize: '11px', color: 'var(--mu)', letterSpacing: '0.04em' }}>
-                        Playtime: SteamSpy
-                      </div>
-                    )}
+                    {/* TIGHTENED DETAILS TABLE (Platform removed, smaller height, labels dimmer, values body size) */}
+                    <div style={{ borderTop: '1px solid var(--hl)', marginTop: '20px' }}>
+                      {(() => {
+                        const isUpcoming = Boolean(game.id.startsWith('epic_upcoming_') || (game.createdAt && game.createdAt > Date.now()));
+                        const rawDate = game.publishedAt || game.createdAt || game.firstSeenAt;
+                        const startedDate = rawDate ? formatDisplayDate(rawDate) : null;
+                        if (!startedDate) return null;
+                        return (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '16px', padding: '8px 0', borderBottom: '1px solid var(--hl)' }}>
+                            <span style={{ fontSize: '12px', color: 'var(--dim)', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>
+                              {isUpcoming ? 'Giveaway starts' : 'Giveaway started'}
+                            </span>
+                            <span style={{ fontSize: '14px', color: 'var(--tx)' }}>{startedDate}</span>
+                          </div>
+                        );
+                      })()}
+                      {game.developer && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '16px', padding: '8px 0', borderBottom: '1px solid var(--hl)' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--dim)', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Developer</span>
+                          <span style={{ fontSize: '14px', color: 'var(--tx)' }}>{game.developer}</span>
+                        </div>
+                      )}
+                      {game.publisher && game.publisher !== game.developer && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '16px', padding: '8px 0', borderBottom: '1px solid var(--hl)' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--dim)', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Publisher</span>
+                          <span style={{ fontSize: '14px', color: 'var(--tx)' }}>{game.publisher}</span>
+                        </div>
+                      )}
+                      {game.releaseDate && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '16px', padding: '8px 0', borderBottom: '1px solid var(--hl)' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--dim)', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Release date</span>
+                          <span style={{ fontSize: '14px', color: 'var(--tx)' }}>{game.releaseDate}</span>
+                        </div>
+                      )}
+                      {game.genres && game.genres.length > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '16px', padding: '8px 0', borderBottom: '1px solid var(--hl)' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--dim)', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>Genres</span>
+                          <span style={{ fontSize: '14px', color: 'var(--tx)' }}>{game.genres.join(', ')}</span>
+                        </div>
+                      )}
+                    </div>
                   </aside>
                 </section>
                 )}
@@ -3369,13 +4938,530 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               <button
                 className="btn"
                 onClick={async () => {
+                  const claimedTitle = cleanDisplayTitle(pendingDeal.title);
                   await dealsStore.claimDeal(pendingDeal);
                   setPendingClaimDealId(null);
+                  if (!hasNotifPermission) {
+                    setClaimPromptData({ title: claimedTitle });
+                  }
                 }}
               >
                 Yes, add to Vault
               </button>
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* 1. CLAIM MOMENT DEAL ALERT PROMPT */}
+      {claimPromptData && !hasNotifPermission && (
+        <div className="claimr-floating-prompt" role="alertdialog" aria-label="Enable Deal Alerts">
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+            <div style={{ fontSize: '20px', lineHeight: 1, marginTop: '2px' }}>🔔</div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: '14px', color: '#ffffff', marginBottom: '4px' }}>
+                Grabbed {claimPromptData.title ? `"${claimPromptData.title}"` : 'this game'}?
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--mu)', lineHeight: 1.5, marginBottom: '12px' }}>
+                Never miss the next free drop on Steam &amp; Epic. Turn on instant alerts before promotions end.
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button
+                  className="btn"
+                  style={{ padding: '7px 16px', fontSize: '12px', fontWeight: 600 }}
+                  onClick={() => {
+                    setClaimPromptData(null);
+                    handleDesktopEnableNotifs();
+                  }}
+                >
+                  Turn on Alerts
+                </button>
+                <a
+                  href={DISCORD_INVITE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn o"
+                  style={{ padding: '7px 12px', fontSize: '12px', textDecoration: 'none' }}
+                  onClick={() => setClaimPromptData(null)}
+                >
+                  Discord &rarr;
+                </a>
+                <button
+                  className="btn o"
+                  style={{ padding: '7px 12px', fontSize: '12px' }}
+                  onClick={() => setClaimPromptData(null)}
+                >
+                  Not now
+                </button>
+              </div>
+            </div>
+            <button
+              onClick={() => setClaimPromptData(null)}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'var(--mu)',
+                cursor: 'pointer',
+                padding: '2px',
+                fontSize: '14px',
+              }}
+              aria-label="Close"
+            >
+              &times;
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 2. GENTLE PERIODIC NOTIFICATION NUDGE (Non-annoying, max once every 3 days) */}
+      {showPeriodicPrompt && !claimPromptData && !hasNotifPermission && (
+        <div className="claimr-floating-prompt" role="alertdialog" aria-label="Free Game Alerts">
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+            <div style={{ fontSize: '20px', lineHeight: 1, marginTop: '2px' }}>🔔</div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: '14px', color: '#ffffff', marginBottom: '4px' }}>
+                Never miss a limited-time free game
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--mu)', lineHeight: 1.5, marginBottom: '12px' }}>
+                Get notified the second verified drops go live on Steam, Epic Games, and GOG. Zero spam, real giveaways only.
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button
+                  className="btn"
+                  style={{ padding: '7px 16px', fontSize: '12px', fontWeight: 600 }}
+                  onClick={() => {
+                    setShowPeriodicPrompt(false);
+                    try {
+                      localStorage.setItem('claimr_last_periodic_notif_prompt', Date.now().toString());
+                    } catch {}
+                    handleDesktopEnableNotifs();
+                  }}
+                >
+                  Turn on Alerts
+                </button>
+                <a
+                  href={DISCORD_INVITE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn o"
+                  style={{ padding: '7px 12px', fontSize: '12px', textDecoration: 'none' }}
+                  onClick={() => setShowPeriodicPrompt(false)}
+                >
+                  Discord &rarr;
+                </a>
+                <button
+                  className="btn o"
+                  style={{ padding: '7px 12px', fontSize: '12px' }}
+                  onClick={() => {
+                    setShowPeriodicPrompt(false);
+                    try {
+                      localStorage.setItem('claimr_last_periodic_notif_prompt', Date.now().toString());
+                      sessionStorage.setItem('claimr_dismissed_periodic_notif_session', 'true');
+                    } catch {}
+                  }}
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+            <button
+              onClick={() => {
+                setShowPeriodicPrompt(false);
+                try {
+                  localStorage.setItem('claimr_last_periodic_notif_prompt', Date.now().toString());
+                  sessionStorage.setItem('claimr_dismissed_periodic_notif_session', 'true');
+                } catch {}
+              }}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'var(--mu)',
+                cursor: 'pointer',
+                padding: '2px',
+                fontSize: '14px',
+              }}
+              aria-label="Close"
+            >
+              &times;
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 3. BLOCKED NOTIFICATIONS UNBLOCK GUIDE MODAL (Hallmark Minimalist & Sleek) */}
+      {showBlockedHelpModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0, 0, 0, 0.85)',
+            backdropFilter: 'blur(28px)',
+            WebkitBackdropFilter: 'blur(28px)',
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '24px',
+            animation: 'fadeIn 0.2s ease-out',
+          }}
+          onClick={() => setShowBlockedHelpModal(false)}
+        >
+          <div
+            style={{
+              backgroundColor: 'rgba(12, 12, 15, 0.96)',
+              border: '1px solid rgba(255, 255, 255, 0.1)',
+              borderRadius: '24px',
+              maxWidth: '440px',
+              width: '100%',
+              padding: '32px 28px 26px',
+              boxShadow: '0 32px 80px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.05)',
+              position: 'relative',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '20px',
+            }}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="blocked-notif-title"
+          >
+            {/* Header with Icon, Title, and Close */}
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                <div
+                  style={{
+                    width: '44px',
+                    height: '44px',
+                    borderRadius: '12px',
+                    backgroundColor: 'rgba(255, 255, 255, 0.04)',
+                    border: '1px solid rgba(255, 255, 255, 0.1)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: '#EDEDEB',
+                    flexShrink: 0,
+                  }}
+                >
+                  <svg
+                    width="20"
+                    height="20"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                    <line x1="2" y1="2" x2="22" y2="22" />
+                  </svg>
+                </div>
+                <div>
+                  <h3
+                    id="blocked-notif-title"
+                    className="s"
+                    style={{
+                      fontSize: '19px',
+                      fontWeight: 700,
+                      margin: '0 0 4px',
+                      color: '#EDEDEB',
+                      letterSpacing: '-0.025em',
+                      lineHeight: 1.2,
+                    }}
+                  >
+                    Notifications Blocked
+                  </h3>
+                  <p style={{ fontSize: '13px', color: 'var(--mu)', margin: 0, lineHeight: 1.4 }}>
+                    Browser permissions are preventing Claimr alerts
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Subtext info */}
+            <p style={{ fontSize: '13px', lineHeight: 1.5, color: 'var(--mu)', margin: 0 }}>
+              Browsers disallow websites from re-requesting alert permissions once blocked. You can re-enable alerts in two quick steps:
+            </p>
+
+            {/* Hallmark Minimal Steps Cards */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {/* Step 1 */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '14px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.025)',
+                  border: '1px solid rgba(255, 255, 255, 0.07)',
+                  borderRadius: '14px',
+                  padding: '13px 15px',
+                }}
+              >
+                <span
+                  style={{
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: '11px',
+                    fontWeight: 700,
+                    color: 'var(--dim)',
+                    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '6px',
+                    padding: '3px 7px',
+                    marginTop: '2px',
+                    flexShrink: 0,
+                    letterSpacing: '0.05em',
+                  }}
+                >
+                  01
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#EDEDEB', marginBottom: '2px', letterSpacing: '-0.01em' }}>
+                    Open site settings
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--mu)', lineHeight: 1.4 }}>
+                    Click the tune (settings) or lock icon in your browser address bar.
+                  </div>
+                </div>
+              </div>
+
+              {/* Step 2 */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '14px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.025)',
+                  border: '1px solid rgba(255, 255, 255, 0.07)',
+                  borderRadius: '14px',
+                  padding: '13px 15px',
+                }}
+              >
+                <span
+                  style={{
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: '11px',
+                    fontWeight: 700,
+                    color: 'var(--dim)',
+                    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '6px',
+                    padding: '3px 7px',
+                    marginTop: '2px',
+                    flexShrink: 0,
+                    letterSpacing: '0.05em',
+                  }}
+                >
+                  02
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: '13.5px', fontWeight: 600, color: '#EDEDEB', marginBottom: '2px', letterSpacing: '-0.01em' }}>
+                    Set Notifications to Allow
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--mu)', lineHeight: 1.4 }}>
+                    Toggle the switch to &ldquo;Allow&rdquo; or click &ldquo;Reset permissions&rdquo;.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginTop: '4px', flexWrap: 'wrap' }}>
+              <a
+                href={DISCORD_INVITE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{
+                  color: '#A5B4FC',
+                  fontSize: '12.5px',
+                  fontWeight: 600,
+                  textDecoration: 'none',
+                }}
+              >
+                Get alerts on Discord instead &rarr;
+              </a>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginLeft: 'auto' }}>
+              <button
+                type="button"
+                onClick={() => setShowBlockedHelpModal(false)}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--mu)',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                  padding: '8px 14px',
+                  borderRadius: '8px',
+                  transition: 'color 0.15s ease',
+                  letterSpacing: '0.01em',
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.color = '#EDEDEB')}
+                onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mu)')}
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined') {
+                    window.location.reload();
+                  }
+                }}
+                style={{
+                  backgroundColor: '#EDEDEB',
+                  color: '#000000',
+                  border: 'none',
+                  borderRadius: '10px',
+                  padding: '9px 20px',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  transition: 'transform 0.15s ease, opacity 0.15s ease',
+                  letterSpacing: '-0.01em',
+                  boxShadow: '0 2px 10px rgba(255, 255, 255, 0.12)',
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.opacity = '0.92')}
+                onMouseLeave={(e) => (e.currentTarget.style.opacity = '1')}
+              >
+                Reload Page
+              </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. FIRST LAUNCH PERSONALIZATION ONBOARDING MODAL (Sleek Minimalistic Skiper-UI / Vanish Input) */}
+      {showOnboarding && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Welcome to Claimr"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            backgroundColor: 'rgba(0, 0, 0, 0.88)',
+            backdropFilter: 'blur(28px)',
+            WebkitBackdropFilter: 'blur(28px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '24px',
+            animation: 'fadeIn 0.25s ease-out',
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '460px',
+              backgroundColor: 'rgba(12, 12, 15, 0.92)',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
+              borderRadius: '28px',
+              padding: '44px 36px 36px',
+              boxShadow: '0 30px 80px rgba(0, 0, 0, 0.95), 0 0 50px rgba(255, 255, 255, 0.03)',
+              textAlign: 'center',
+              position: 'relative',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+            }}
+          >
+            {/* Ambient subtle logo glow */}
+            <div style={{ position: 'relative', marginBottom: '20px' }}>
+              <div
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  inset: '-10px',
+                  background: 'radial-gradient(circle, rgba(16, 185, 129, 0.28) 0%, transparent 70%)',
+                  borderRadius: '50%',
+                  filter: 'blur(16px)',
+                  pointerEvents: 'none',
+                }}
+              />
+              <img
+                src="/Icon_Latest.png"
+                alt="Claimr"
+                style={{
+                  position: 'relative',
+                  width: '58px',
+                  height: '58px',
+                  borderRadius: '14px',
+                  boxShadow: '0 10px 25px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.14)',
+                  display: 'block',
+                }}
+              />
+            </div>
+
+            {/* Title & subtitle */}
+            <h2
+              className="s"
+              style={{
+                fontSize: '26px',
+                fontWeight: 700,
+                margin: '0 0 8px',
+                color: '#EDEDEB',
+                letterSpacing: '-0.025em',
+                lineHeight: 1.2,
+              }}
+            >
+              What should we call you?
+            </h2>
+            <p
+              style={{
+                fontSize: '14px',
+                color: 'var(--mu)',
+                margin: '0 0 28px',
+                lineHeight: 1.5,
+                maxWidth: '340px',
+              }}
+            >
+              Enter your name or gamer tag to personalize your giveaways feed.
+            </p>
+
+            {/* Skiper-UI / VanishForm PlaceholdersAndVanishInput Component */}
+            <div style={{ width: '100%', marginBottom: '20px' }}>
+              <PlaceholdersAndVanishInput
+                placeholders={[
+                  'Enter your name...',
+                  'GhostHunter',
+                  'ShadowWalker',
+                  'PixelHero',
+                  'Commander',
+                  'Alex',
+                  'Valkyrie',
+                ]}
+                value={onboardingInput}
+                onChange={(e) => setOnboardingInput(e.target.value)}
+                onSubmit={(submitted) => handleCompleteOnboarding(submitted)}
+                maxLength={20}
+              />
+            </div>
+
+            {/* Bottom Actions */}
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={handleSkipOnboarding}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--mu)',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  transition: 'color 0.15s ease',
+                  textDecoration: 'none',
+                  letterSpacing: '0.01em',
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.color = '#EDEDEB')}
+                onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mu)')}
+              >
+                Skip for now &rarr;
+              </button>
+            </div>
           </div>
         </div>
       )}

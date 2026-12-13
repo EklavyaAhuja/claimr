@@ -16,18 +16,21 @@ import {
   registerBackgroundFetch,
   requestNotificationPermissions,
   registerWebPushSubscription,
+  syncWebPushPreferences,
   getNotificationPermissionStatus,
 } from '../services/notificationService';
 import { getSavedName, saveName } from './OnboardingScreen';
 import StoreIcon from '../components/StoreIcon';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { dealsStore } from '../services/dealsStore';
+import { BACKEND_URL } from '../config/backend';
 import { updateCheckerService, UpdateInfo, getCurrentNativeVersion } from '../services/updateCheckerService';
 import { copyToClipboard } from '../utils/clipboard';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { hapticFeedback } from '../utils/haptics';
+import { hapticFeedback, isHapticsEnabled, setHapticsEnabled } from '../utils/haptics';
 import { Ionicons } from '@expo/vector-icons';
 import appJson from '../../app.json';
+import WhatsNewModal from '../components/WhatsNewModal';
 
 interface SettingsScreenProps {
   userName?: string;
@@ -119,6 +122,18 @@ function SettingsScreen({
   // 18+ Content Preferences (Item 6)
   const [alwaysShow18Plus, setAlwaysShow18Plus] = useState(() => dealsStore.getAlwaysShow18Plus());
   const [introAnimation, setIntroAnimation] = useState(true);
+  const [hapticsEnabled, setHapticsEnabledState] = useState(() => isHapticsEnabled());
+  const [whatsNewVisible, setWhatsNewVisible] = useState(false);
+
+  const handleToggleHaptics = () => {
+    const nextVal = !hapticsEnabled;
+    setHapticsEnabledState(nextVal);
+    setHapticsEnabled(nextVal);
+    if (nextVal) {
+      hapticFeedback.light();
+    }
+    updateSettings({ hapticsEnabled: nextVal });
+  };
 
   useEffect(() => {
     AsyncStorage.getItem('claimr_intro_animation_enabled').then(async (val) => {
@@ -324,12 +339,18 @@ function SettingsScreen({
     } else if (loaded.introAnimation !== undefined) {
       setIntroAnimation(loaded.introAnimation);
     }
+    if (loaded.hapticsEnabled !== undefined) {
+      setHapticsEnabledState(loaded.hapticsEnabled);
+      setHapticsEnabled(loaded.hapticsEnabled);
+    }
   };
 
   const updateSettings = useCallback(
     async (updates: Partial<AppSettings>) => {
+      let nextSettings: AppSettings | null = null;
       setSettings((prev) => {
         const next = { ...prev, ...updates };
+        nextSettings = next;
         saveAppSettings(next).catch((err) => console.warn('[Settings] Failed to save:', err));
         return next;
       });
@@ -339,6 +360,20 @@ function SettingsScreen({
         if (granted && Platform.OS === 'web') {
           registerWebPushSubscription().catch(() => {});
         }
+      } else if (
+        Platform.OS === 'web' &&
+        (updates.notificationsEnabled !== undefined ||
+          updates.notificationPlatforms !== undefined ||
+          updates.notificationTypes !== undefined ||
+          updates.onlyOneClickNotifications !== undefined)
+      ) {
+        const merged = nextSettings || { ...settings, ...updates };
+        syncWebPushPreferences({
+          enabled: merged.notificationsEnabled,
+          platforms: merged.notificationPlatforms,
+          types: merged.notificationTypes,
+          onlyOneClick: Boolean(merged.onlyOneClickNotifications),
+        }).catch(() => {});
       }
 
       if (
@@ -348,7 +383,7 @@ function SettingsScreen({
         await registerBackgroundFetch();
       }
     },
-    [settings.notificationsEnabled]
+    [settings]
   );
 
   const togglePlatform = (platform: string) => {
@@ -397,15 +432,17 @@ function SettingsScreen({
 
     // 2. Transmit to backend (which records it in the database and forwards to Discord)
     let backendSuccess = false;
-    try {
-      const res = await fetch('https://lootquest-backend.onrender.com/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(feedbackEntry),
-      });
-      backendSuccess = res.ok;
-    } catch (err: any) {
-      console.warn('[Feedback] Backend dispatch error:', err?.message);
+    if (BACKEND_URL) {
+      try {
+        const res = await fetch(`${BACKEND_URL}/feedback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(feedbackEntry),
+        });
+        backendSuccess = res.ok;
+      } catch (err: any) {
+        console.warn('[Feedback] Backend dispatch error:', err?.message);
+      }
     }
 
     // 3. Fallback: Only dispatch directly from app if backend was unreachable
@@ -593,12 +630,29 @@ function SettingsScreen({
         />
       </View>
 
+      {/* Section: Device (Android only) */}
+      {Platform.OS === 'android' && (
+        <>
+          <Text style={styles.sectionHeading}>Device</Text>
+          <View style={[styles.setRow, { borderTopWidth: 1, borderTopColor: COLORS.border }]}>
+            <View style={{ flex: 1, paddingRight: 12 }}>
+              <Text style={styles.setTitle}>Haptic feedback</Text>
+              <Text style={styles.setSub}>Vibrate device on taps, claims, and card actions</Text>
+            </View>
+            <PrototypeSwitch
+              value={hapticsEnabled}
+              onToggle={handleToggleHaptics}
+            />
+          </View>
+        </>
+      )}
+
       {/* Section: Privacy */}
       <Text style={styles.sectionHeading}>Privacy</Text>
       <View style={[styles.setRow, { borderTopWidth: 1, borderTopColor: COLORS.border }]}>
         <View style={{ flex: 1, paddingRight: 12 }}>
-          <Text style={styles.setTitle}>Anonymous usage count</Text>
-          <Text style={styles.setSub}>Sends a random ID and the Claimr version once a day. Nothing else.</Text>
+          <Text style={styles.setTitle}>Anonymous app metrics</Text>
+          <Text style={styles.setSub}>Shares basic in-app activity and version stats to help us fix bugs and improve giveaway tracking. Never includes personal data.</Text>
         </View>
         <PrototypeSwitch
           value={settings.anonymousUsageCount}
@@ -743,14 +797,17 @@ function SettingsScreen({
       )}
 
       <Pressable
-        onPress={() => openUrlSafely(updateInfo?.releaseUrl || 'https://github.com/EklavyaAhuja/claimr/releases')}
+        onPress={() => {
+          hapticFeedback.light();
+          setWhatsNewVisible(true);
+        }}
         style={styles.setRow}
       >
         <View style={{ flex: 1, paddingRight: 12 }}>
           <Text style={styles.setTitle}>What's new</Text>
           <Text style={styles.setSub}>Release notes and latest improvements</Text>
         </View>
-        <Text style={styles.arrowIcon}>↗</Text>
+        <Text style={styles.arrowIcon}>›</Text>
       </Pressable>
 
       <Pressable
@@ -759,7 +816,7 @@ function SettingsScreen({
       >
         <View style={{ flex: 1, paddingRight: 12 }}>
           <Text style={styles.setTitle}>Join our Discord</Text>
-          <Text style={styles.setSub}>Chat with other Claimr users and hear about drops early</Text>
+          <Text style={styles.setSub}>Instant #free-games drop bot + early alerts</Text>
         </View>
         <Text style={styles.arrowIcon}>↗</Text>
       </Pressable>
@@ -774,6 +831,11 @@ function SettingsScreen({
         </View>
         <Text style={styles.arrowIcon}>↗</Text>
       </Pressable>
+
+      <WhatsNewModal
+        visible={whatsNewVisible}
+        onClose={() => setWhatsNewVisible(false)}
+      />
     </ScrollView>
   );
 }
