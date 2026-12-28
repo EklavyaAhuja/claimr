@@ -2,6 +2,13 @@
   "buildCommand": "npx expo export --platform web && node -e \"const fs=require('fs'); fs.readdirSync('public').filter(f=>f!=='index.html').forEach(f=>fs.copyFileSync('public/'+f, 'dist/'+f));\"",
   "outputDirectory": "dist",
   "cleanUrls": false,
+  "redirects": [
+    {
+      "source": "/landing",
+      "destination": "/",
+      "statusCode": 301
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",
@@ -16,19 +23,55 @@
       "destination": "/robots.txt"
     },
     {
+      "source": "/llms.txt",
+      "destination": "/llms.txt"
+    },
+    {
       "source": "/sitemap.xml",
-      "destination": "/sitemap.xml"
+      "destination": "/api/sitemap"
+    },
+    {
+      "source": "/rss.xml",
+      "destination": "/api/rss"
     },
     {
       "source": "/(google[a-zA-Z0-9]+\\.html)",
       "destination": "/$1"
     },
     {
-      "source": "/game/(.*)",
-      "destination": "/index.html"
+      "source": "/home",
+      "destination": "/api/platform-seo?page=home"
     },
     {
-      "source": "/((?!api/|_expo/|_vercel/|favicon|manifest|sw|Icon|assets|robots|sitemap|google).*)",
+      "source": "/feed",
+      "destination": "/api/platform-seo?page=feed"
+    },
+    {
+      "source": "/free-games",
+      "destination": "/api/platform-seo?page=free-games"
+    },
+    {
+      "source": "/epic-games",
+      "destination": "/api/platform-seo?page=epic-games"
+    },
+    {
+      "source": "/steam",
+      "destination": "/api/platform-seo?page=steam"
+    },
+    {
+      "source": "/gog",
+      "destination": "/api/platform-seo?page=gog"
+    },
+    {
+      "source": "/ending-soon",
+      "destination": "/api/platform-seo?page=ending-soon"
+    },
+    {
+      "source": "/game/(.*)",
+      "destination": "/api/game-seo?id=$1"
+    },
+    {
+      "source": "/((?!api/|_expo/|_vercel/|favicon|manifest|sw|Icon|assets|robots|llms\\.txt|sitemap|rss\\.xml|google|landing-|claimr-|free-games|epic-games|steam|gog|ending-soon).*)",
       "destination": "/index.html"
     }
   ],

@@ -45,6 +45,7 @@ import {
   isDealExpired,
   getStoreDisplayName,
   cleanReviewScoreLabel,
+  getClaimCtaLabel,
 } from '../utils/dealUtils';
 import { FONTS, COLORS, RADIUS } from '../theme/theme';
 import { PRIME_GAMING_CONFIG } from '../config/primeGaming';
@@ -272,7 +273,7 @@ function ShelfCard({
   const handleDirectClaimLongPress = useCallback(
     (e: any) => {
       e?.stopPropagation?.();
-      const label = isClaimed ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      const label = isClaimed ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal);
       if (Platform.OS === 'android') {
         ToastAndroid.show(label, ToastAndroid.SHORT);
       } else {
@@ -365,7 +366,7 @@ function ShelfCard({
     String(rawEnd).toUpperCase().includes('PERMANENT') ||
     String(rawEnd).toUpperCase().includes('NO EXP');
   const timeLeftDisplay = isNoExpiry ? '∞' : (deal.timeLeft || getTimeLeft(rawEnd, deal.platform) || '∞');
-  const displayTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
+  const displayTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title, Boolean(deal.hasAdminOverride || deal.isCustomAdmin));
 
   const hasRealRating =
     typeof deal.steamRatingPercent === 'number' &&
@@ -428,7 +429,7 @@ function ShelfCard({
                   pressed && styles.quickClaimBtnPressed,
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel={isClaimed ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+                accessibilityLabel={isClaimed ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal)}
                 accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
               >
                 {isClaimed ? (

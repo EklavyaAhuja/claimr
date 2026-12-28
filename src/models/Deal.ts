@@ -85,5 +85,7 @@ export interface Deal {
   remainingKeys?: number;
   requiredArp?: number;
   requiredTier?: string;
+  hasAdminOverride?: boolean;
+  isCustomAdmin?: boolean;
 }
 

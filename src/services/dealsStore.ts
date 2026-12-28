@@ -39,6 +39,8 @@ import {
   getStoreDisplayName,
   isStaleUndatedGamerPowerDlcOrLoot,
   cleanReviewScoreLabel,
+  getDealSlug,
+  matchesDealSlugOrId,
 } from '../utils/dealUtils';
 import { BACKEND_URL } from '../config/backend';
 import { PRIME_GAMING_CONFIG } from '../config/primeGaming';
@@ -540,6 +542,18 @@ export function buildCandidatesForDeal(
       candidates.push({ url: norm, source });
     }
   };
+
+  if ((deal as any).imageCleared) {
+    return candidates;
+  }
+
+  if (((deal as any).hasAdminOverride || (deal as any).isCustomAdmin) && (deal.resolvedImage || deal.image)) {
+    pushCandidate(deal.resolvedImage || deal.image, deal.source === 'gamerpower' ? 'gamerpower' : 'reddit');
+    if (deal.image && deal.image !== deal.resolvedImage) {
+      pushCandidate(deal.image, deal.source === 'gamerpower' ? 'gamerpower' : 'reddit');
+    }
+    return candidates;
+  }
 
   // 1. Detect if this is an Epic Games deal
   const isEpic = (deal.platform || '').toLowerCase().includes('epic') ||
@@ -1665,6 +1679,11 @@ class DealsStore {
           publishedAt: p.publishedAt || updated.publishedAt,
           createdAt: p.createdAt || updated.createdAt,
           firstSeenAt: p.firstSeenAt || updated.firstSeenAt,
+          // Preserve admin-curated or backend-resolved artwork and Steam overrides
+          image: (p as any).imageCleared ? '' : (((p as any).hasAdminOverride || (this.lastSyncedFromBackend && p.image && !isBadArt(p.image))) ? p.image : (updated.image || p.image)),
+          resolvedImage: (p as any).imageCleared ? undefined : (((p as any).hasAdminOverride || (this.lastSyncedFromBackend && p.resolvedImage && !isBadArt(p.resolvedImage))) ? p.resolvedImage : (p.resolvedImage || updated.resolvedImage)),
+          steamAppId: (p as any).steamLinkCleared ? undefined : (p.steamAppId || updated.steamAppId),
+          steamUrl: (p as any).steamLinkCleared ? undefined : (p.steamUrl || updated.steamUrl),
           // Preserve classification, type, and claimed state so filter counts & categories never jump
           type: p.type,
           platform: p.platform,
@@ -1867,13 +1886,28 @@ class DealsStore {
     const is18Plus = isReddit18 || isSteamAdult || textHasMature;
 
     // Attach resolvedImage, resolvedPoster, resolvedSource if present in memory map
-    const rawWinnerImage = deal.resolvedImage || this.resolvedImages[deal.id] || deal.image;
-    const rawWinnerPoster = deal.resolvedPoster || this.resolvedPosters[deal.id];
     const isPortraitUrl = (u?: string | null) =>
       typeof u === 'string' && (u.includes('library_600x900') || u.includes('tall') || u.includes('600x900') || u.includes('gqv76.png') || u.includes('kcgyv.png'));
+    const hasAdminArtOverride = Boolean((deal as any).hasAdminOverride || (deal as any).isCustomAdmin);
+    const isImgCleared = Boolean((deal as any).imageCleared);
+    if (isImgCleared) {
+      delete this.resolvedImages[deal.id];
+      delete this.resolvedPosters[deal.id];
+      delete this.resolvedSources[deal.id];
+    }
+    const backendWide = deal.resolvedImage || deal.image;
+    const rawWinnerImage = isImgCleared
+      ? undefined
+      : (hasAdminArtOverride || (this.lastSyncedFromBackend && backendWide && !isBadArt(backendWide) && !isPortraitUrl(backendWide))
+        ? (backendWide || this.resolvedImages[deal.id])
+        : (deal.resolvedImage || this.resolvedImages[deal.id] || deal.image));
+    const rawWinnerPoster = isImgCleared ? undefined : (deal.resolvedPoster || this.resolvedPosters[deal.id]);
     const winnerImage = !isBadArt(rawWinnerImage) && !isPortraitUrl(rawWinnerImage) ? rawWinnerImage : undefined;
     const winnerPoster = !isBadArt(rawWinnerPoster) ? rawWinnerPoster : undefined;
-    const winnerSource = deal.resolvedSource || this.resolvedSources[deal.id];
+    const winnerSource = isImgCleared ? undefined : (deal.resolvedSource || this.resolvedSources[deal.id]);
+    if (!isImgCleared && winnerImage && (hasAdminArtOverride || (this.lastSyncedFromBackend && deal.resolvedImage === winnerImage)) && this.resolvedImages[deal.id] !== winnerImage) {
+      this.resolvedImages[deal.id] = winnerImage;
+    }
 
     if (!this.firstSeenMap[deal.id]) {
       this.firstSeenMap[deal.id] = deal.firstSeenAt || deal.publishedAt || deal.createdAt || (Date.now() - 86400000);
@@ -1888,14 +1922,17 @@ class DealsStore {
       deal.iosUrl ||
       deal.androidUrl ||
       (deal.url && !deal.url.includes('reddit.com') ? deal.url : undefined);
-    const updatedClaimMethod = determineClaimMethod(
-      deal.instructions || '',
-      deal.title || '',
-      deal.platform || '',
-      effectiveGiveawayUrl || deal.url,
-      deal.id,
-      deal.source
-    );
+    const stepText = Array.isArray(deal.claimSteps) ? deal.claimSteps.join(' ') : '';
+    const updatedClaimMethod = deal.claimMethod === 'tasks'
+      ? 'tasks'
+      : determineClaimMethod(
+          `${deal.instructions || ''} ${deal.description || ''} ${stepText}`,
+          deal.title || '',
+          deal.platform || '',
+          effectiveGiveawayUrl || deal.url,
+          deal.id,
+          deal.source
+        );
 
     const dealWithKeyMeta = keyDropEnrichmentService.enrichSynchronously(deal);
     const keyMeta = extractKeyGiveawayMetadata(deal);
@@ -1915,8 +1952,8 @@ class DealsStore {
 
     const finalPlatform = isAlienware ? 'Alienware Arena' : correctedPlatform;
     const finalEntrySiteLabel = isAlienware ? 'Alienware Arena' : (deal.entrySiteLabel || undefined);
-    const finalClaimMethod = isAlienware ? 'tasks' : updatedClaimMethod;
-    const finalIsEntryRequired = isAlienware ? true : (deal.isEntryRequired ?? false);
+    const finalClaimMethod = (isAlienware || deal.isEntryRequired || updatedClaimMethod === 'tasks') ? 'tasks' : updatedClaimMethod;
+    const finalIsEntryRequired = (isAlienware || finalClaimMethod === 'tasks') ? true : (deal.isEntryRequired ?? false);
 
     return {
       ...dealWithKeyMeta,
@@ -1946,8 +1983,47 @@ class DealsStore {
     const processSingleDeal = async (deal: Deal) => {
       if (generation !== undefined && this.syncGeneration !== generation) return;
 
+      const isImgCleared = Boolean((deal as any).imageCleared);
+      const hasAdminArtOverride = Boolean((deal as any).hasAdminOverride || (deal as any).isCustomAdmin);
+      if (isImgCleared) {
+        delete this.resolvedImages[deal.id];
+        delete this.resolvedPosters[deal.id];
+        delete this.resolvedSources[deal.id];
+        deal.resolvedImage = undefined;
+        deal.resolvedPoster = undefined;
+        deal.image = '';
+        cacheUpdated = true;
+        return;
+      }
+
+      if (hasAdminArtOverride && (deal.resolvedImage || deal.image)) {
+        const adminArt = (deal.resolvedImage || deal.image) as string;
+        deal.resolvedImage = adminArt;
+        this.resolvedImages[deal.id] = adminArt;
+        if (!deal.resolvedPoster && this.resolvedPosters[deal.id] !== adminArt) {
+          deal.resolvedPoster = adminArt;
+          this.resolvedPosters[deal.id] = adminArt;
+        }
+        deal.resolvedSource = 'fallback';
+        this.resolvedSources[deal.id] = 'fallback';
+        cacheUpdated = true;
+        return;
+      }
+
+      const backendWideArt = deal.resolvedImage || deal.image;
+      if (this.lastSyncedFromBackend && backendWideArt && !isBadArt(backendWideArt) && !/library_600x900|600x900|tall|portrait/i.test(backendWideArt)) {
+        deal.resolvedImage = backendWideArt;
+        if (this.resolvedImages[deal.id] !== backendWideArt) {
+          this.resolvedImages[deal.id] = backendWideArt;
+          cacheUpdated = true;
+        }
+        deal.resolvedSource = deal.resolvedSource || (deal.source === 'gamerpower' ? 'gamerpower' : 'fallback');
+        this.resolvedSources[deal.id] = deal.resolvedSource;
+        return;
+      }
+
       // Direct Steam app ID from URL or title search for non-Epic games
-      if (!deal.steamAppId) {
+      if (!deal.steamAppId && !(deal as any).steamLinkCleared && !hasAdminArtOverride) {
         const directAppId = extractSteamAppIdFromDealUrls(deal);
         if (directAppId) {
           deal.steamAppId = directAppId;
@@ -2332,11 +2408,12 @@ class DealsStore {
           claimSteps: (d.claimSteps && d.claimSteps.length > 0) ? d.claimSteps : prev.claimSteps,
           screenshots: (d.screenshots && d.screenshots.length > 0) ? d.screenshots : (steamChanged ? undefined : prev.screenshots),
           bannerImage: d.bannerImage || prev.bannerImage,
+          image: (d as any).imageCleared ? '' : (d.image || prev.image),
           steamAppId: (d as any).steamLinkCleared ? undefined : (d.steamAppId || prev.steamAppId),
           steamUrl: (d as any).steamLinkCleared ? undefined : (d.steamUrl || prev.steamUrl),
-          resolvedPoster: d.resolvedPoster || prev.resolvedPoster,
-          resolvedImage: d.resolvedImage || prev.resolvedImage,
-          resolvedSource: d.resolvedSource || prev.resolvedSource,
+          resolvedPoster: (d as any).imageCleared ? undefined : ((d as any).hasAdminOverride && (d.resolvedImage || d.image) ? (d.resolvedPoster || d.resolvedImage || d.image) : (d.resolvedPoster || prev.resolvedPoster)),
+          resolvedImage: (d as any).imageCleared ? undefined : ((d as any).hasAdminOverride ? (d.resolvedImage || d.image) : (d.resolvedImage || prev.resolvedImage)),
+          resolvedSource: (d as any).imageCleared ? undefined : (d.resolvedSource || prev.resolvedSource),
           currentPrice: d.currentPrice || prev.currentPrice,
           originalPrice: d.originalPrice || prev.originalPrice,
           worth: d.worth || prev.worth,
@@ -2624,6 +2701,8 @@ class DealsStore {
       for (const deal of [...this.deals, ...this.claimedDeals]) {
         if (!deal?.id || seenIds.has(deal.id)) continue;
         seenIds.add(deal.id);
+        if ((deal as any).imageCleared || (deal as any).hasAdminOverride || (deal as any).isCustomAdmin) continue;
+        if (this.lastSyncedFromBackend && (deal.resolvedImage || deal.image) && !isBadArt(deal.resolvedImage || deal.image)) continue;
         const src = this.resolvedSources[deal.id] || deal.resolvedSource;
         const hasVerifiedBoth = Boolean(
           (this.resolvedImages[deal.id] || deal.resolvedImage) &&
@@ -3348,15 +3427,15 @@ class DealsStore {
     if (id === 'prime-gaming-notice') {
       return this.getPrimeNoticeDeal();
     }
-    const primeMatch = this.primeGames.find((d) => d.id === id);
+    const primeMatch = this.primeGames.find((d) => matchesDealSlugOrId(d, id, this.primeGames));
     if (primeMatch) {
       return primeMatch;
     }
-    const found = this.deals.find((d) => d.id === id);
+    const found = this.deals.find((d) => matchesDealSlugOrId(d, id, this.deals));
     if (found) {
       return found;
     }
-    const claimed = this.claimedDeals.find((d) => d.id === id);
+    const claimed = this.claimedDeals.find((d) => matchesDealSlugOrId(d, id, this.claimedDeals));
     if (claimed) return claimed;
 
     // Check claimedDeals by clean title / normalized title fallback

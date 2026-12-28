@@ -245,12 +245,12 @@ export function getCatchyNotificationTitle(
       ? `${keyPlatform} `
       : '';
     if (isDlc) {
-      return `${keyPrefix}DLC key on ${actualHost}`;
+      return `${keyPrefix}DLC Key on ${actualHost}`;
     }
     if (isBeta) {
       return `${keyPrefix}Beta on ${actualHost}`;
     }
-    return `${keyPrefix}key on ${actualHost}`;
+    return `${keyPrefix}Key on ${actualHost}`;
   }
 
   // Direct storefront or non-task giveaway
@@ -311,9 +311,55 @@ export async function sendFreeGameNotification(post: RedditPost, bypassContentFi
   )) {
     return;
   }
-  const title = getCatchyNotificationTitle(post.platform, post.type, post.url, post.title, post.isTask);
-  const { isTask } = resolveDealHostAndDifficulty(post.platform, post.url, post.title, post.selftext, post.isTask);
-  const body = post.cleanTitle + (isTask ? ' · Tasks required' : '');
+  const storeTitle = getCatchyNotificationTitle(post.platform, post.type, post.url, post.title, post.isTask);
+  const { isTask, actualHost } = resolveDealHostAndDifficulty(post.platform, post.url, post.title, post.selftext, post.isTask);
+  const rawRichBody = String((post as any).pushBody || (post as any).quickTake || '').trim();
+  const hasRichBody = Boolean(
+    rawRichBody &&
+    cleanTitleForMatching(rawRichBody) &&
+    cleanTitleForMatching(rawRichBody) !== cleanTitleForMatching(post.cleanTitle || '')
+  );
+
+  // Keep lockscreen titles <= 44 chars so the platform/catch suffix is never truncated
+  const shortHost = String(actualHost || post.platform || 'Steam')
+    .replace(/^Epic Games$/i, 'Epic')
+    .replace(/^Epic Games Mobile$/i, 'Epic Mobile')
+    .replace(/^PlayStation$/i, 'PS');
+  const compactStore = isTask
+    ? storeTitle.replace(/\s+on\s+.+$/i, '').trim()
+    : storeTitle.replace(/^Free on .+$/i, `Free · ${shortHost}`).replace(/^Free DLC on .+$/i, `DLC · ${shortHost}`).replace(/^Beta on .+$/i, `Beta · ${shortHost}`);
+
+  let title = storeTitle;
+  if (hasRichBody) {
+    const MAX_TITLE = 44;
+    const full = `${post.cleanTitle} · ${storeTitle}`;
+    const withShort = `${post.cleanTitle} · ${compactStore}`;
+    if (full.length <= MAX_TITLE) {
+      title = full;
+    } else if (withShort.length <= MAX_TITLE) {
+      title = withShort;
+    } else {
+      const avail = Math.max(12, MAX_TITLE - compactStore.length - 4);
+      let trimmed = String(post.cleanTitle || '').slice(0, avail);
+      const lastSpace = trimmed.lastIndexOf(' ');
+      if (lastSpace >= Math.floor(avail * 0.55)) trimmed = trimmed.slice(0, lastSpace);
+      title = `${trimmed.replace(/[\s,;:–—-]+$/, '')}… · ${compactStore}`;
+    }
+  }
+
+  const baseBody = hasRichBody ? rawRichBody : post.cleanTitle;
+  const needsTasksSuffix = Boolean(isTask && !baseBody.toLowerCase().includes('task') && !baseBody.toLowerCase().includes('quest'));
+  const tasksSuffix = needsTasksSuffix ? ' · Tasks required' : '';
+  const MAX_BODY = 110;
+  const bodyRoom = Math.max(20, MAX_BODY - tasksSuffix.length);
+  let body = baseBody;
+  if (body.length > bodyRoom) {
+    let trimmed = body.slice(0, bodyRoom - 1);
+    const lastSpace = trimmed.lastIndexOf(' ');
+    if (lastSpace >= Math.floor(bodyRoom * 0.6)) trimmed = trimmed.slice(0, lastSpace);
+    body = `${trimmed.replace(/[\s,;:–—-]+$/, '')}…`;
+  }
+  body += tasksSuffix;
 
   if (Platform.OS === 'web') {
     // 1. Dispatch browser / ServiceWorker notification
@@ -1085,6 +1131,65 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+function arraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function waitForActiveSwRegistration(
+  initialReg: ServiceWorkerRegistration | null
+): Promise<ServiceWorkerRegistration | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+  let reg = initialReg;
+  try {
+    if (!reg) {
+      reg = (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register('/sw.js'));
+    }
+  } catch {
+    return null;
+  }
+  if (reg?.active) return reg;
+
+  const readyPromise = navigator.serviceWorker.ready.catch(() => null);
+  const worker = reg?.installing || reg?.waiting;
+  const activatedPromise = worker
+    ? new Promise<ServiceWorkerRegistration | null>((resolve) => {
+        const onState = () => {
+          if (worker.state === 'activated' || reg?.active) {
+            worker.removeEventListener('statechange', onState);
+            resolve(reg);
+          } else if (worker.state === 'redundant') {
+            worker.removeEventListener('statechange', onState);
+            resolve(null);
+          }
+        };
+        worker.addEventListener('statechange', onState);
+      })
+    : new Promise<null>(() => {});
+
+  const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000));
+  const resolved = await Promise.race([readyPromise, activatedPromise, timeoutPromise]);
+  if (resolved?.active) return resolved;
+  return reg?.active ? reg : null;
+}
+
+export async function hasActiveWebPushSubscription(): Promise<boolean> {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return false;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg || !reg.pushManager) return false;
+    const sub = await reg.pushManager.getSubscription();
+    return Boolean(sub && sub.endpoint);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Subscribes to standard browser Web Push (VAPID) and registers the subscription
  * with the Claimr backend server so notifications arrive even when PWA/browser is closed.
@@ -1095,35 +1200,38 @@ export async function registerWebPushSubscription(
   if (!BACKEND_BASE_URL) return false;
   if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
-  if (Notification.permission !== 'granted') return false;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return false;
 
   try {
-    let reg: ServiceWorkerRegistration | null = null;
+    let existingReg: ServiceWorkerRegistration | null = null;
     try {
-      reg = (await navigator.serviceWorker.getRegistration()) || null;
-      if (!reg) {
-        reg = await navigator.serviceWorker.register('/sw.js');
+      existingReg = (await navigator.serviceWorker.getRegistration()) || null;
+      if (!existingReg) {
+        existingReg = await navigator.serviceWorker.register('/sw.js');
       }
     } catch (e) {
       console.warn('[NotificationService] Service worker register check:', e);
     }
 
-    const swReadyPromise = navigator.serviceWorker.ready;
-    const timeoutPromise = new Promise<ServiceWorkerRegistration | null>((resolve) =>
-      setTimeout(() => resolve(null), 5000)
-    );
-    const readyReg = await Promise.race([swReadyPromise, timeoutPromise]);
-    const finalReg = readyReg || reg;
-
+    const finalReg = await waitForActiveSwRegistration(existingReg);
     if (!finalReg || !finalReg.pushManager) {
-      console.warn('[NotificationService] PushManager not available on registration.');
+      console.warn('[NotificationService] Active ServiceWorker/PushManager unavailable for push registration.');
       return false;
     }
 
+    const convertedKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
     let sub = await finalReg.pushManager.getSubscription();
 
+    // Re-subscribe if existing browser subscription used an outdated/mismatched VAPID key
+    if (sub && sub.options?.applicationServerKey) {
+      const existingKey = new Uint8Array(sub.options.applicationServerKey);
+      if (!arraysEqual(existingKey, convertedKey)) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
+
     if (!sub) {
-      const convertedKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
       sub = await finalReg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: convertedKey as any,
@@ -1131,16 +1239,32 @@ export async function registerWebPushSubscription(
     }
 
     if (sub) {
-      if (!BACKEND_BASE_URL) return false;
       const subJson = sub.toJSON();
+      if (!subJson?.endpoint || !subJson?.keys?.p256dh || !subJson?.keys?.auth) {
+        return false;
+      }
       const preferences = await getCurrentWebPushPreferences(overridePrefs);
-      const res = await fetch(`${BACKEND_BASE_URL}/register-web-push`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription: subJson, preferences }),
-      });
-      console.log('[NotificationService] ✅ Web push subscription & preferences registered with backend:', res.status);
-      return true;
+      const bodyStr = JSON.stringify({ subscription: subJson, preferences });
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(`${BACKEND_BASE_URL}/register-web-push`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bodyStr,
+          });
+          if (res.ok) {
+            console.log('[NotificationService] Web push subscription & preferences registered:', res.status);
+            return true;
+          }
+          console.warn('[NotificationService] /register-web-push returned HTTP', res.status);
+        } catch (netErr) {
+          console.warn('[NotificationService] /register-web-push attempt failed:', netErr);
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 2500));
+        }
+      }
     }
   } catch (err) {
     console.warn('[NotificationService] Web push subscription failed:', err);
@@ -1238,7 +1362,9 @@ export function isPlatformSelectedForNotification(
       if (actualHostLower.includes('prime') || actualHostLower.includes('amazon')) matchedStores.push('prime gaming');
       if (actualHostLower.includes('playstation') || actualHostLower.includes('ps4') || actualHostLower.includes('ps5') || actualHostLower.includes('psn')) matchedStores.push('playstation');
       if (actualHostLower.includes('xbox')) matchedStores.push('xbox');
-      if (actualHostLower.includes('indiegala') || actualHostLower.includes('gala')) matchedStores.push('indiegala');
+      if (actualHostLower.includes('indiegala') || actualHostLower.includes('gala')) {
+        return selectedLower.includes('indiegala') || hasOthersSelected;
+      }
 
       if (matchedStores.length > 0) {
         return matchedStores.some((store) => selectedLower.includes(store));
@@ -1275,7 +1401,9 @@ export function isPlatformSelectedForNotification(
   if (platLower.includes('prime') || platLower.includes('amazon')) matchedStores.push('prime gaming');
   if (platLower.includes('playstation') || platLower.includes('ps4') || platLower.includes('ps5') || platLower.includes('psn')) matchedStores.push('playstation');
   if (platLower.includes('xbox')) matchedStores.push('xbox');
-  if (platLower.includes('indiegala') || platLower.includes('gala')) matchedStores.push('indiegala');
+  if (platLower.includes('indiegala') || platLower.includes('gala')) {
+    return selectedLower.includes('indiegala') || hasOthersSelected;
+  }
 
   if (matchedStores.length > 0) {
     return matchedStores.some((store) => selectedLower.includes(store));
@@ -1339,7 +1467,7 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
     const notification = remoteMessage.notification || {};
     const title = data.title || notification.title || '';
     const body = data.body || notification.body || '';
-    const { url, postId, isCustom, image, redditTitle, gameTitle, isManualPush, originalPrice, expiresAt, publishedAt, platform, type } = data;
+    const { url, postId, isCustom, image, redditTitle, gameTitle, isManualPush, backendVerified, originalPrice, expiresAt, publishedAt, platform, type } = data;
 
     if (title || body) {
       const settings = await getAppSettings();
@@ -1449,6 +1577,10 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
 
       const parsedPubTime = publishedAt ? Number(publishedAt) : 0;
       const resolvedCleanTitle = (gameTitle && String(gameTitle).trim()) || parsed.cleanTitle || title || 'Free Game';
+      const rawPushBody = String((data as any).pushBody || (data as any).pushTagline || (data as any).quickTake || body || '').trim();
+      const safePushBody = (rawPushBody && cleanTitleForMatching(rawPushBody) !== cleanTitleForMatching(resolvedCleanTitle))
+        ? rawPushBody
+        : undefined;
       const mockPost: RedditPost = {
         id: postId || remoteMessage.messageId || String(Date.now()),
         title: rawTitle,
@@ -1463,13 +1595,18 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
         domain: '',
         isTask: hostDetails.isTask,
         coverImage: safeImageUrl,
+        ...(safePushBody ? { pushBody: safePushBody } : {}),
         ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
         ...(originalPrice ? { originalPrice: String(originalPrice) } : {}),
       } as any;
 
-      const isAdminManualPush =
+      const isExplicitManualPush =
         String(isManualPush || '').toLowerCase() === 'true' ||
         String(mockPost.id || '').startsWith('custom_');
+      const isTrustedBackendPush =
+        isExplicitManualPush ||
+        String(backendVerified || '').toLowerCase() === 'true';
+      const isAdminManualPush = isTrustedBackendPush;
 
       // Deduplicate auto-deals within 7 days; always deliver explicit admin manual pushes (custom_*)
       if (!isAdminManualPush) {
@@ -1540,6 +1677,14 @@ async function handleRemoteMessage(remoteMessage: any): Promise<void> {
       if (!typeMatches) {
         if (__DEV__) {
           console.log(`[NotificationService] Skipping notification for "${mockPost.cleanTitle}" because type "${mockPost.type}" is unchecked.`);
+        }
+        return;
+      }
+
+      // Filter check 3b: Respect user's One-Click-Only setting on non-explicit-manual auto-drops
+      if (!isExplicitManualPush && settings.onlyOneClickNotifications && mockPost.isTask) {
+        if (__DEV__) {
+          console.log(`[NotificationService] Skipping task notification for "${mockPost.cleanTitle}" (onlyOneClickNotifications enabled).`);
         }
         return;
       }

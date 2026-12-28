@@ -6,6 +6,7 @@ import {
   requestNotificationPermissions,
   registerWebPushSubscription,
 } from '../services/notificationService';
+import { sendDailyPing } from '../services/usageAnalytics';
 import { hapticFeedback } from './haptics';
 
 export function useNotifBanner() {
@@ -43,7 +44,12 @@ export function useNotifBanner() {
           setHasNotifPermission(true);
           setIsNotifBannerDismissed(true);
           if (Platform.OS === 'web' && typeof window !== 'undefined') {
-            try { localStorage.setItem('claimr_notifications_enabled', 'true'); } catch {}
+            registerWebPushSubscription().then((ok) => {
+              if (ok) {
+                try { localStorage.setItem('claimr_notifications_enabled', 'true'); } catch {}
+                sendDailyPing(true);
+              }
+            }).catch(() => {});
           } else {
             await AsyncStorage.setItem('claimr_dismissed_notif_banner', 'true');
           }
@@ -72,10 +78,14 @@ export function useNotifBanner() {
       setHasNotifPermission(true);
       setIsNotifBannerDismissed(true);
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        try { localStorage.setItem('claimr_notifications_enabled', 'true'); } catch {}
-        registerWebPushSubscription().catch(() => {});
+        const subOk = await registerWebPushSubscription().catch(() => false);
+        if (subOk) {
+          try { localStorage.setItem('claimr_notifications_enabled', 'true'); } catch {}
+          sendDailyPing(true);
+        }
       } else {
         await AsyncStorage.setItem('claimr_dismissed_notif_banner', 'true');
+        sendDailyPing(true);
       }
     } else {
       setIsNotifBannerDismissed(true);

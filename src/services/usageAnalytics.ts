@@ -2,7 +2,7 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import appJson from '../../app.json';
 import { getAppSettings } from './storageService';
-import { getNotificationPermissionStatus } from './notificationService';
+import { getNotificationPermissionStatus, hasActiveWebPushSubscription } from './notificationService';
 import { BACKEND_URL } from '../config/backend';
 
 const ANALYTICS_URL = BACKEND_URL;
@@ -126,7 +126,12 @@ function getDeviceModel(): string | null {
 async function isPushPermissionEnabled(): Promise<boolean> {
   try {
     if (Platform.OS === 'web') {
-      return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+      if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
+        return false;
+      }
+      // Report true only when an active browser PushSubscription exists (catches browsers blocking push or failed SW subscribe)
+      const hasSub = await hasActiveWebPushSubscription();
+      return hasSub;
     }
     return (await getNotificationPermissionStatus()) === 'granted';
   } catch {

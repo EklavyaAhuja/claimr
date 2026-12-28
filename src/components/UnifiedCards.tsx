@@ -28,6 +28,7 @@ import {
   parseDateToMs,
   getStoreDisplayName,
   cleanReviewScoreLabel,
+  getClaimCtaLabel,
 } from '../utils/dealUtils';
 import { dealsStore } from '../services/dealsStore';
 import Gate18PlusModal from './Gate18PlusModal';
@@ -178,7 +179,7 @@ function PosterCardComponent({
 
   const hostInfo = getGiveawayHostName(deal);
   const displayStore = hostInfo.isTaskHost ? hostInfo.host : storeShortName(deal.platform);
-  const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
+  const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title, Boolean(deal.hasAdminOverride || deal.isCustomAdmin));
 
   const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
   const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
@@ -197,7 +198,7 @@ function PosterCardComponent({
   const handleDirectClaimLongPress = useCallback(
     (e: any) => {
       e?.stopPropagation?.();
-      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal);
       if (Platform.OS === 'android') {
         ToastAndroid.show(label, ToastAndroid.SHORT);
       } else {
@@ -264,7 +265,7 @@ function PosterCardComponent({
                 pressed && styles.quickClaimBtnPressed,
               ]}
               accessibilityRole="button"
-              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal)}
               accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
             >
               {isClaimedState ? (
@@ -410,7 +411,7 @@ function LandscapeCardComponent({
 
   const hostInfo = getGiveawayHostName(deal);
   const displayStore = hostInfo.isTaskHost ? hostInfo.host : storeShortName(deal.platform);
-  const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
+  const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title, Boolean(deal.hasAdminOverride || deal.isCustomAdmin));
 
   const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
   const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
@@ -429,7 +430,7 @@ function LandscapeCardComponent({
   const handleDirectClaimLongPress = useCallback(
     (e: any) => {
       e?.stopPropagation?.();
-      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal);
       if (Platform.OS === 'android') {
         ToastAndroid.show(label, ToastAndroid.SHORT);
       } else {
@@ -498,7 +499,7 @@ function LandscapeCardComponent({
                 pressed && styles.quickClaimBtnPressed,
               ]}
               accessibilityRole="button"
-              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal)}
               accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
             >
               {isClaimedState ? (
@@ -661,7 +662,7 @@ function BannerCardComponent({
 
   const hostInfo = getGiveawayHostName(deal);
   const displayStore = hostInfo.isTaskHost ? hostInfo.host : storeShortName(deal.platform);
-  const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title);
+  const cleanedTitle = isGated ? '18+ game' : cleanDisplayTitle(deal.title, Boolean(deal.hasAdminOverride || deal.isCustomAdmin));
 
   const rawStoreUrl = deal.giveawayUrl || deal.url || deal.storeUrl || '';
   const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
@@ -680,7 +681,7 @@ function BannerCardComponent({
   const handleDirectClaimLongPress = useCallback(
     (e: any) => {
       e?.stopPropagation?.();
-      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`;
+      const label = isClaimedState ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal);
       if (Platform.OS === 'android') {
         ToastAndroid.show(label, ToastAndroid.SHORT);
       } else {
@@ -743,7 +744,7 @@ function BannerCardComponent({
                 pressed && styles.quickClaimBtnPressed,
               ]}
               accessibilityRole="button"
-              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : `Claim on ${storeDisplayName}`}
+              accessibilityLabel={isClaimedState ? `Claimed on ${storeDisplayName}` : getClaimCtaLabel(deal)}
               accessibilityHint={`Opens ${storeDisplayName} directly in your browser`}
             >
               {isClaimedState ? (
@@ -786,24 +787,35 @@ function BannerCardComponent({
 
           {/* Row 3: <Price /> and time left on one row, and the claim button in that strip */}
           <View style={styles.bannerActionRow}>
-            <View style={styles.bannerPriceAndTime}>
-              <Price
-                worth={deal.worth || deal.originalPrice}
-                isEstimated={deal.isEstimated}
-                size="sm"
-              />
-              {timeInfo.main !== '∞' && (
-                <Text
-                  style={[
-                    styles.bannerTimeNum,
-                    urgent && styles.bannerTimeNumUrgent,
-                  ]}
-                  numberOfLines={1}
-                >
-                  {timeInfo.main} {timeInfo.sub !== 'LEFT' && timeInfo.sub !== 'PERMANENT' && timeInfo.sub !== 'NO EXPIRY' ? timeInfo.sub : ''}
+            {isPrimeNoticeCard ? (
+              <View style={styles.bannerPriceAndTime}>
+                <Text style={{ fontFamily: FONTS.bold, fontSize: 12, color: '#EDEDEB' }}>
+                  Included with Prime
                 </Text>
-              )}
-            </View>
+                <Text style={styles.bannerTimeNum} numberOfLines={1}>
+                  ∞
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.bannerPriceAndTime}>
+                <Price
+                  worth={deal.worth || deal.originalPrice}
+                  isEstimated={deal.isEstimated}
+                  size="sm"
+                />
+                {timeInfo.main !== '∞' && (
+                  <Text
+                    style={[
+                      styles.bannerTimeNum,
+                      urgent && styles.bannerTimeNumUrgent,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {timeInfo.main} {timeInfo.sub !== 'LEFT' && timeInfo.sub !== 'PERMANENT' && timeInfo.sub !== 'NO EXPIRY' ? timeInfo.sub : ''}
+                  </Text>
+                )}
+              </View>
+            )}
 
             {isClaimedState && (
               <View style={styles.claimedRow}>

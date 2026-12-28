@@ -12,6 +12,11 @@ import {
   formatDisplayDate,
   isItchDeal,
   cleanReviewScoreLabel,
+  getClaimCtaLabel,
+  getGiveawayHostName,
+  isPrimeDeal,
+  getDealSlug,
+  matchesDealSlugOrId,
 } from '../utils/dealUtils';
 import {
   requestNotificationPermissions,
@@ -30,7 +35,7 @@ import { keyDropEnrichmentService, KeyDropInfo } from '../services/KeyDropEnrich
 import { fetchUpcomingFreeGames, UpcomingGameInfo } from '../services/EpicPromotionsService';
 import { WEB_CSS } from '../web/tokens';
 import { HOME_SECTIONS } from '../web/homeSections';
-import ClaimrLandingPage from './ClaimrLandingPage';
+import FollowArtLanding from './FollowArtLanding';
 import { PlaceholdersAndVanishInput } from './PlaceholdersAndVanishInput';
 import StoreIcon from './StoreIcon';
 import { sendDailyPing } from '../services/usageAnalytics';
@@ -183,7 +188,10 @@ const matchDealType = (d: Deal, typeKey: string): boolean => {
 // Sentence-trimmed 2-line clean short description helper for hero
 const getHeroShortDescription = (deal: Deal | null): string | null => {
   if (!deal) return null;
-  const raw = deal.aboutGame || deal.steamDescription || deal.fullDescription || deal.description || '';
+  const cleanTitleNorm = String(deal.title || '').trim().toLowerCase();
+  const aboutText = String(deal.aboutGame || '').trim();
+  const useAbout = Boolean(aboutText && aboutText.toLowerCase() !== cleanTitleNorm && aboutText.length > cleanTitleNorm.length + 5);
+  const raw = (useAbout ? aboutText : '') || deal.steamDescription || deal.fullDescription || deal.description || aboutText || '';
   if (!raw || typeof raw !== 'string') return null;
 
   let text = raw
@@ -348,19 +356,51 @@ export function getFriendlyCategoryLabel(type?: string): string {
   return clean.replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+const parseDesktopLocation = (): { route: 'landing' | 'home' | 'feed' | 'vault' | 'alerts' | 'settings' | 'game' | 'prime'; gameId: string | null; normalizeTo?: string } => {
+  if (typeof window === 'undefined') return { route: 'landing', gameId: null };
+  const rawHash = window.location.hash.replace(/^#\/?/, '');
+  const hashParts = rawHash.split('/').filter(Boolean);
+  const hashRoot = (hashParts[0] || '').toLowerCase();
+
+  // Backwards-compatibility for old #... URLs (also normalizes URL bar to clean paths!)
+  if (hashRoot === 'game' && hashParts[1]) {
+    return { route: 'game', gameId: hashParts[1], normalizeTo: `/game/${hashParts[1]}` };
+  }
+  if (hashRoot === 'app') {
+    return { route: 'home', gameId: null, normalizeTo: '/home' };
+  }
+  if (['home', 'feed', 'vault', 'alerts', 'settings', 'prime'].includes(hashRoot)) {
+    return { route: hashRoot as any, gameId: null, normalizeTo: `/${hashRoot}` };
+  }
+  if (hashRoot === 'landing' || hashRoot === 'gallery' || hashRoot === 'overview') {
+    return { route: 'landing', gameId: null, normalizeTo: '/' };
+  }
+
+  // Clean path-based routes: /, /home, /feed, /vault, /alerts, /settings, /prime, /game/:id
+  const pathParts = (window.location.pathname || '/').split('/').filter(Boolean);
+  const pathRoot = (pathParts[0] || '').toLowerCase();
+  if (pathRoot === 'game' && pathParts[1]) {
+    return { route: 'game', gameId: pathParts[1] };
+  }
+  if (pathRoot === 'app') {
+    return { route: 'home', gameId: null, normalizeTo: '/home' };
+  }
+  if (['home', 'feed', 'vault', 'alerts', 'settings', 'prime'].includes(pathRoot)) {
+    return { route: pathRoot as any, gameId: null };
+  }
+  if (pathRoot === 'landing') {
+    return { route: 'landing', gameId: null, normalizeTo: '/' };
+  }
+
+  const isPWA = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true;
+  if (isPWA) return { route: 'home', gameId: null };
+  return { route: 'landing', gameId: null };
+};
+
 export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?: () => void } = {}) {
-  const [route, setRoute] = useState<'landing' | 'home' | 'feed' | 'vault' | 'alerts' | 'settings' | 'game' | 'prime'>(() => {
-    if (typeof window !== 'undefined') {
-      const hash = window.location.hash.slice(1);
-      const root = hash.split('/')[0];
-      if (['home', 'feed', 'vault', 'alerts', 'settings', 'prime'].includes(root)) return root as any;
-      if (root === 'game') return 'game';
-      const isPWA = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true;
-      if (isPWA) return 'home';
-      return 'home';
-    }
-    return 'landing';
-  });
+  const [route, setRoute] = useState<'landing' | 'home' | 'feed' | 'vault' | 'alerts' | 'settings' | 'game' | 'prime'>(() =>
+    parseDesktopLocation().route
+  );
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [gameOriginRoute, setGameOriginRoute] = useState<'feed' | 'home' | 'vault' | 'prime'>('feed');
   const [deals, setDeals] = useState<Deal[]>([]);
@@ -635,10 +675,18 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
         setIsNotifBlocked(false);
         setShowBlockedHelpModal(false);
         setBannerAlertMessage(null);
-        await registerWebPushSubscription().catch((e) => console.warn('[DesktopWebApp] Push reg error:', e));
-        try {
-          localStorage.setItem('claimr_notifications_enabled', 'true');
-        } catch {}
+        const subOk = await registerWebPushSubscription().catch((e) => {
+          console.warn('[DesktopWebApp] Push reg error:', e);
+          return false;
+        });
+        if (subOk) {
+          try {
+            localStorage.setItem('claimr_notifications_enabled', 'true');
+          } catch {}
+          sendDailyPing(true);
+        } else {
+          setBannerAlertMessage('Browser permission granted, but Web Push subscription failed. Reload or enable Google push messaging in browser settings.');
+        }
       } else {
         setNotifButtonState('idle');
         if (typeof window !== 'undefined' && 'Notification' in window) {
@@ -670,7 +718,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       if (Notification.permission === 'granted') {
         setHasNotifPermission(true);
         setIsNotifBlocked(false);
-        registerWebPushSubscription().catch(() => {});
+        registerWebPushSubscription().then((ok) => {
+          if (ok) {
+            try { localStorage.setItem('claimr_notifications_enabled', 'true'); } catch {}
+            sendDailyPing(true);
+          }
+        }).catch(() => {});
       } else if (Notification.permission === 'denied') {
         setIsNotifBlocked(true);
       }
@@ -685,10 +738,14 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             setIsNotifBlocked(false);
             setShowBlockedHelpModal(false);
             setBannerAlertMessage(null);
-            registerWebPushSubscription().catch(() => {});
-            try {
-              localStorage.setItem('claimr_notifications_enabled', 'true');
-            } catch {}
+            registerWebPushSubscription().then((ok) => {
+              if (ok) {
+                try {
+                  localStorage.setItem('claimr_notifications_enabled', 'true');
+                } catch {}
+                sendDailyPing(true);
+              }
+            }).catch(() => {});
           } else if (status.state === 'denied') {
             setIsNotifBlocked(true);
             setHasNotifPermission(false);
@@ -913,38 +970,22 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       }
     });
 
-    // Hash router listener (#home, #feed, #vault, #alerts, #settings, #prime, #game/:id)
+    // Clean path + legacy hash router listener (/, /home, /feed, /vault, /alerts, /settings, /prime, /game/:id)
     const handleHashChange = () => {
-      const rawHash = window.location.hash.slice(1);
-      const parts = rawHash.split('/');
-
-      if (parts[0] === 'game' && parts[1]) {
-        setSelectedGameId(parts[1]);
+      const parsed = parseDesktopLocation();
+      if (parsed.normalizeTo) {
+        try { window.history.replaceState({}, '', parsed.normalizeTo); } catch (_) {}
+      }
+      if (parsed.route === 'game' && parsed.gameId) {
+        setSelectedGameId(parsed.gameId);
         setRoute('game');
         window.scrollTo(0, 0);
         return;
       }
-      if (['home', 'feed', 'vault', 'alerts', 'settings', 'prime'].includes(parts[0])) {
-        setRoute(parts[0] as any);
-        setSelectedGameId(null);
-        window.scrollTo(0, 0);
-        return;
-      }
-
-      // Any other hash stays on the landing page (in-page anchors like #missed-games, #the-gap, etc.)
-      setRoute('landing');
+      setRoute(parsed.route);
       setSelectedGameId(null);
-
-      // In-page anchor scroll mapping
-      let targetId = parts[0];
-      if (targetId === 'the-problem') targetId = 'the-gap';
-      if (targetId === 'how-it-works') targetId = 'systems';
-
-      if (targetId && !['landing', 'overview'].includes(targetId)) {
-        setTimeout(() => {
-          const el = document.getElementById(targetId);
-          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 80);
+      if (parsed.route !== 'landing') {
+        window.scrollTo(0, 0);
       }
     };
 
@@ -962,6 +1003,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     let handleSwMsg: ((e: MessageEvent) => void) | null = null;
     if (typeof window !== 'undefined') {
       window.addEventListener('hashchange', handleHashChange);
+      window.addEventListener('popstate', handleHashChange);
       window.addEventListener('lq-sw-update-available', handleSwUpdate);
       window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       handleHashChange();
@@ -1065,6 +1107,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       unsubscribe();
       if (typeof window !== 'undefined') {
         window.removeEventListener('hashchange', handleHashChange);
+        window.removeEventListener('popstate', handleHashChange);
         window.removeEventListener('lq-sw-update-available', handleSwUpdate);
         window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       if (handleSwMsg && 'serviceWorker' in navigator) { navigator.serviceWorker.removeEventListener('message', handleSwMsg); }
@@ -1146,8 +1189,33 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
         route === 'home' || route === 'vault' || route === 'prime' ? route : 'feed'
       );
     }
+    const allKnownDeals = [...deals, ...primeGames, ...claimedDeals];
+    let resolvedSlug = id;
+    if (newRoute === 'game' && id) {
+      const matched =
+        allKnownDeals.find((d) => matchesDealSlugOrId(d, id, allKnownDeals)) ||
+        upcomingGames.find((u) => u.deal && matchesDealSlugOrId(u.deal, id, allKnownDeals))?.deal;
+      if (matched) {
+        resolvedSlug = getDealSlug(matched, allKnownDeals);
+        setSelectedGameId(matched.id);
+      } else {
+        setSelectedGameId(id);
+      }
+      setRoute('game');
+    } else {
+      setSelectedGameId(null);
+      setRoute(newRoute as any);
+    }
+    const targetPath = newRoute === 'landing'
+      ? '/'
+      : (resolvedSlug ? `/${newRoute}/${resolvedSlug}` : `/${newRoute}`);
     if (typeof window !== 'undefined') {
-      window.location.hash = id ? `${newRoute}/${id}` : newRoute;
+      try {
+        if (window.location.pathname !== targetPath || window.location.hash) {
+          window.history.pushState({}, '', targetPath);
+        }
+      } catch (_) {}
+      window.scrollTo(0, 0);
     }
   };
 
@@ -1155,7 +1223,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     if (syncing) return;
     setSyncing(true);
     try {
-      await dealsStore.sync(force);
+      await Promise.all([
+        dealsStore.sync(force),
+        fetchUpcomingFreeGames(force)
+          .then((games) => setUpcomingGames(games))
+          .catch(() => {}),
+      ]);
       setLastSyncedAt(Date.now());
     } finally {
       setSyncing(false);
@@ -1174,6 +1247,49 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     }
     prevRouteRef.current = route;
   }, [route]);
+
+  // Keep <link rel="canonical"> and document.title in sync per route so /home, /feed, etc. index individually
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const base = 'https://claimr-app.vercel.app';
+    let canonical = `${base}/`;
+    let title = 'Claimr — Free Games Found | Steam, Epic & GOG Giveaway Radar';
+    if (route === 'home') {
+      canonical = `${base}/home`;
+      title = 'Home — Best Free Game Right Now | Claimr';
+    } else if (route === 'feed') {
+      canonical = `${base}/feed`;
+      title = 'Live Free Games Feed — Steam, Epic & GOG | Claimr';
+    } else if (route === 'vault') {
+      canonical = `${base}/vault`;
+      title = 'Your Vault — Claimed Games & Savings | Claimr';
+    } else if (route === 'alerts') {
+      canonical = `${base}/alerts`;
+      title = 'Giveaway Alerts & Notifications | Claimr';
+    } else if (route === 'settings') {
+      canonical = `${base}/settings`;
+      title = 'Settings | Claimr';
+    } else if (route === 'prime') {
+      canonical = `${base}/prime`;
+      title = 'Prime Gaming Free Games | Claimr';
+    } else if (route === 'game' && selectedGameId) {
+      const allKnown = [...deals, ...primeGames, ...claimedDeals];
+      const matched = allKnown.find((d) => matchesDealSlugOrId(d, selectedGameId, allKnown));
+      const cleanSlug = matched ? getDealSlug(matched, allKnown) : selectedGameId;
+      canonical = `${base}/game/${encodeURIComponent(cleanSlug)}`;
+      title = matched?.title
+        ? `${cleanDisplayTitle(matched.title, Boolean(matched.hasAdminOverride || matched.isCustomAdmin))} — Free Game | Claimr`
+        : 'Free Game Deal | Claimr';
+    }
+    document.title = title;
+    let link = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'canonical';
+      document.head.appendChild(link);
+    }
+    link.href = canonical;
+  }, [route, selectedGameId, deals]);
 
   // Trigger initial sync only when starting directly inside the app (skip for landing-page visitors)
   useEffect(() => {
@@ -1350,17 +1466,18 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     return getHeroShortDescription(currentHero);
   }, [currentHero]);
 
-  // Selected game for detail view
+  // Selected game for detail view (matches both legacy IDs and clean SEO slugs!)
   const activeSelectedGame = useMemo(() => {
     if (!selectedGameId) return null;
-    const matchedUpcoming = upcomingGames.find((u) => u.deal && u.deal.id === selectedGameId);
+    const allKnown = [...activeDeals, ...primeGames, ...claimedDeals];
+    const matchedUpcoming = upcomingGames.find((u) => u.deal && matchesDealSlugOrId(u.deal, selectedGameId, allKnown));
     if (matchedUpcoming?.deal) {
       return matchedUpcoming.deal;
     }
     return (
-      activeDeals.find((d) => d.id === selectedGameId) ||
-      primeGames.find((d) => d.id === selectedGameId) ||
-      claimedDeals.find((d) => d.id === selectedGameId) ||
+      activeDeals.find((d) => matchesDealSlugOrId(d, selectedGameId, allKnown)) ||
+      primeGames.find((d) => matchesDealSlugOrId(d, selectedGameId, allKnown)) ||
+      claimedDeals.find((d) => matchesDealSlugOrId(d, selectedGameId, allKnown)) ||
       null
     );
   }, [selectedGameId, activeDeals, primeGames, claimedDeals, upcomingGames]);
@@ -1414,12 +1531,15 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
       }
     }).catch(() => {});
 
-    // 1. Fetch real screenshots (Steam / Epic)
+    // 1. Fetch real screenshots (Steam / Epic) — seed immediately if backend already sent real screenshots
+    if (Array.isArray(activeSelectedGame.screenshots) && activeSelectedGame.screenshots.length > 1) {
+      setGameScreenshots(activeSelectedGame.screenshots);
+    }
     dealsStore.getScreenshotsForDeal(activeSelectedGame).then((shots) => {
       if (active && Array.isArray(shots) && shots.length > 0) {
-        setGameScreenshots(shots);
+        setGameScreenshots((prev) => (prev.length > 1 && shots.length <= 1 ? prev : shots));
       } else if (active) {
-        setGameScreenshots([]);
+        setGameScreenshots((prev) => (prev.length > 1 ? prev : []));
       }
     });
 
@@ -1479,6 +1599,16 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             }
 
             const finalAppId = steamData.steamAppId || sAppId;
+            if (finalAppId && /^\d+$/.test(finalAppId)) {
+              dealsStore
+                .getSteamScreenshots(finalAppId)
+                .then((steamShots) => {
+                  if (active && Array.isArray(steamShots) && steamShots.length > 0) {
+                    setGameScreenshots((prev) => (prev.length > 1 ? prev : steamShots));
+                  }
+                })
+                .catch(() => {});
+            }
             const reviewCount = steamData.steamReviewCount ?? activeSelectedGame.steamReviewCount ?? 0;
             if (finalAppId && reviewCount >= 25) {
               try {
@@ -1505,7 +1635,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
             const content = await fetchEpicProductContent(epicSlug);
             if (active && content) {
               if (content.screenshots && content.screenshots.length > 0) {
-                setGameScreenshots((prev) => (prev.length > 0 ? prev : content.screenshots));
+                setGameScreenshots((prev) => (prev.length > 1 ? prev : content.screenshots));
               }
               setEnrichedGameData((prev) => ({
                 ...(prev || {}),
@@ -1554,7 +1684,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
   useEffect(() => {
     if (typeof document !== 'undefined') {
       if (route === 'game' && game) {
-        document.title = `${cleanDisplayTitle(game.title)} - Claimr`;
+        document.title = `${cleanDisplayTitle(game.title, Boolean(game.hasAdminOverride || game.isCustomAdmin))} - Claimr`;
       } else {
         document.title = 'Claimr - Free Game Radar & Alerts';
       }
@@ -1726,8 +1856,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
 
   const getCleanPrice = (deal: Deal): { original: string; free: boolean } => {
     const rawWorth = deal.worth || deal.originalPrice;
-    if (rawWorth && rawWorth !== 'N/A' && rawWorth !== '0' && rawWorth !== '$0' && rawWorth !== '$0.00') {
-      const pStr = String(rawWorth).startsWith('$') ? String(rawWorth) : `$${rawWorth}`;
+    const trimmed = String(rawWorth || '').trim();
+    if (
+      trimmed &&
+      !/^(free|n\/a|none|0|\$0|\$0\.00|\$free)$/i.test(trimmed)
+    ) {
+      const pStr = trimmed.startsWith('$') || /^[€£₹¥]/.test(trimmed) ? trimmed : `$${trimmed}`;
       return { original: pStr, free: true };
     }
     return { original: '', free: true };
@@ -1799,6 +1933,9 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
     const hasImage = !is18Gated && !!artworkUrl && !failedImages[d.id];
 
     const isPrimeNoticeCard = d.id === 'prime-gaming-notice' || Boolean(d.isBundleNotice);
+    const isPrimeCard = isPrimeNoticeCard || isPrimeDeal(d);
+    const ctaLabel = getClaimCtaLabel(d);
+    const hostInfo = getGiveawayHostName(d);
     const rawStoreUrl = d.giveawayUrl || d.url || d.storeUrl || '';
     const directStoreUrl = rawStoreUrl && !rawStoreUrl.startsWith('http') ? `https://${rawStoreUrl}` : rawStoreUrl;
 
@@ -1838,8 +1975,8 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               target="_blank"
               rel="noopener noreferrer"
               className="quick-claim-pill"
-              title={`Claim on ${storeName}`}
-              aria-label={`Claim on ${storeName}`}
+              title={ctaLabel}
+              aria-label={ctaLabel}
               onClick={(e) => {
                 e.stopPropagation();
                 triggerSpark(e, '#FFD700', 'loot');
@@ -1893,18 +2030,28 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
           ) : (
             <div className="art-fallback">
               <StoreLogo store={storeName} size={28} />
-              <span className="art-fallback-title">{cleanDisplayTitle(d.title)}</span>
+              <span className="art-fallback-title">{cleanDisplayTitle(d.title, Boolean(d.hasAdminOverride || d.isCustomAdmin))}</span>
             </div>
           )}
         </div>
         <div style={{ paddingTop: '12px' }}>
           <div className="row" style={{ alignItems: 'center', gap: '6px' }}>
-            <span className="m">{typeInfo.label}</span>
-            <span className="tag-sep">&middot;</span>
+            {!isPrimeNoticeCard && (
+              <>
+                <span className="m">{hostInfo.isTaskHost ? 'TASKS' : typeInfo.label}</span>
+                <span className="tag-sep">&middot;</span>
+              </>
+            )}
             <StoreLogo store={storeName} size={13} />
-            <span className="m">{storeName}</span>
+            <span className="m">
+              {isPrimeNoticeCard
+                ? 'Prime Gaming'
+                : (hostInfo.isTaskHost && hostInfo.host && hostInfo.host.toLowerCase() !== storeName.toLowerCase()
+                  ? `${storeName} · ${hostInfo.host}`
+                  : storeName)}
+            </span>
           </div>
-          <div className="t s">{is18Gated ? '18+ game' : cleanDisplayTitle(d.title)}</div>
+          <div className="t s">{is18Gated ? '18+ game' : cleanDisplayTitle(d.title, Boolean(d.hasAdminOverride || d.isCustomAdmin))}</div>
           <div className="row" style={{ justifyContent: 'space-between' }}>
             <span>
               {claimedNow ? (
@@ -1933,6 +2080,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                     Undo
                   </button>
                 </span>
+              ) : isPrimeNoticeCard ? (
+                <span className="m" style={{ color: '#EDEDEB', fontWeight: 600 }}>Included with Prime</span>
+              ) : isPrimeCard ? (
+                <span className="m" style={{ color: '#EDEDEB', fontWeight: 600 }}>
+                  {priceInfo.original ? `${priceInfo.original} · Included with Prime` : 'Included with Prime'}
+                </span>
               ) : priceInfo.original ? (
                 <>
                   <span className="old">{priceInfo.original}</span>{' '}
@@ -1946,7 +2099,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               className={`m ${hotNow ? 'hot-pulse' : ''}`}
               style={{ color: hotNow ? 'var(--time)' : 'var(--mu)' }}
             >
-              {extraMeta || (d.endDate ? getTimeLeft(d.endDate, d.platform) : 'Active')}
+              {isPrimeNoticeCard ? '∞' : (extraMeta || (d.endDate ? getTimeLeft(d.endDate, d.platform) : 'Active'))}
             </span>
           </div>
         </div>
@@ -1959,14 +2112,17 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
 
   if (route === 'landing') {
     return (
-      <ClaimrLandingPage
+      <FollowArtLanding
         onLaunchApp={() => {
-          triggerSync(true);
-          navigateTo('feed');
+          setRoute('home');
+          setSelectedGameId(null);
+          triggerSync(false);
+          if (typeof window !== 'undefined') {
+            window.scrollTo(0, 0);
+            try { window.history.pushState({}, '', '/home'); } catch (_) {}
+          }
         }}
         onNavigate={navigateTo as any}
-        activeDealsCount={activeDeals.length}
-        totalSavingsValue={totalActiveValue}
       />
     );
   }
@@ -2736,7 +2892,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                     </p>
 
                     {/* GAME TITLE (Very large dominant title) */}
-                    <h2 className="title">{cleanDisplayTitle(currentHero.title)}</h2>
+                    <h2 className="title">{cleanDisplayTitle(currentHero.title, Boolean(currentHero.hasAdminOverride || currentHero.isCustomAdmin))}</h2>
 
                     {/* SHORT DESCRIPTION: 2 lines max, trimmed at sentence, dimmer color */}
                     {heroDescription && (
@@ -2784,7 +2940,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                           target="_blank"
                           rel="noopener noreferrer"
                         >
-                          Open giveaway page
+                          {getClaimCtaLabel(currentHero)}
                         </a>
                       ) : null}
                     </div>
@@ -2847,7 +3003,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                         <div style={{ padding: '24px' }}>
                           <StoreLogo store={currentHero.platform || currentHero.source} size={48} />
                           <span style={{ fontSize: '14px', fontWeight: 600, color: '#EDEDEB', marginTop: '10px', display: 'block' }}>
-                            {cleanDisplayTitle(currentHero.title)}
+                            {cleanDisplayTitle(currentHero.title, Boolean(currentHero.hasAdminOverride || currentHero.isCustomAdmin))}
                           </span>
                         </div>
                       )}
@@ -3430,7 +3586,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                           lineHeight: 1.3,
                         }}
                       >
-                        {cleanDisplayTitle(d.title)}
+                        {cleanDisplayTitle(d.title, Boolean(d.hasAdminOverride || d.isCustomAdmin))}
                       </h3>
                       {price.original && (
                         <div className="m" style={{ color: 'var(--mu)', fontSize: '13px', marginBottom: '8px' }}>
@@ -3624,7 +3780,12 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                           const granted = await requestNotificationPermissions();
                           setHasNotifPermission(granted);
                           if (granted) {
-                            registerWebPushSubscription().catch(() => {});
+                            registerWebPushSubscription().then((ok) => {
+                              if (ok) {
+                                try { localStorage.setItem('claimr_notifications_enabled', 'true'); } catch {}
+                                sendDailyPing(true);
+                              }
+                            }).catch(() => {});
                             setSettings((s: any) => ({ ...s, notif: true }));
                           }
                         }}
@@ -4035,7 +4196,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                             <div className="art-fallback">
                               <StoreLogo store={game.platform || game.source} size={48} />
                               <span className="art-fallback-title" style={{ fontSize: '20px' }}>
-                                {cleanDisplayTitle(game.title)}
+                                {cleanDisplayTitle(game.title, Boolean(game.hasAdminOverride || game.isCustomAdmin))}
                               </span>
                             </div>
                           )}
@@ -4106,56 +4267,103 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                     {game.quickTake && !/^(?:claim|grab|get|download)\b.*\bfree\b.*(?:limited\s*time|while\s*it\s*lasts|before\s*it\s*(?:expires|ends))?\.?$/i.test(game.quickTake.trim()) ? (
                       <div
                         style={{
-                          marginTop: Boolean((gameTrailer && gameTrailer.url) || (gameScreenshots && gameScreenshots.length > 0)) ? '24px' : '18px',
-                          padding: '12px 14px',
-                          borderRadius: '10px',
-                          border: '1px solid rgba(255,255,255,0.08)',
-                          background: 'rgba(255,255,255,0.03)',
+                          marginTop: Boolean((gameTrailer && gameTrailer.url) || (gameScreenshots && gameScreenshots.length > 0)) ? '26px' : '22px',
+                          paddingLeft: '16px',
+                          paddingTop: '2px',
+                          paddingBottom: '2px',
+                          borderLeft: '2px solid #34D399',
                         }}
                       >
-                        <span className="m" style={{ display: 'block', marginBottom: '6px' }}>
+                        <span className="m" style={{ display: 'block', marginBottom: '7px', color: '#34D399', fontSize: '10.5px', letterSpacing: '0.1em' }}>
                           Quick take
                         </span>
-                        <p className="detail-prose" style={{ margin: 0, color: '#EDEDEB', fontSize: '14px', lineHeight: 1.5 }}>
+                        <p className="detail-prose" style={{ margin: 0, color: '#EDEDEB', fontSize: '16.5px', fontWeight: 500, letterSpacing: '-0.01em', lineHeight: 1.55 }}>
                           {cleanFormatting(game.quickTake)}
                         </p>
                       </div>
                     ) : null}
 
                     {/* ABOUT THIS GAME */}
-                    <div style={{ marginTop: (game.quickTake && !/^(?:claim|grab|get|download)\b.*\bfree\b.*(?:limited\s*time|while\s*it\s*lasts|before\s*it\s*(?:expires|ends))?\.?$/i.test(game.quickTake.trim())) ? '22px' : (Boolean((gameTrailer && gameTrailer.url) || (gameScreenshots && gameScreenshots.length > 0)) ? '28px' : '22px') }}>
-                      <span className="m" style={{ display: 'block', marginBottom: '8px' }}>
+                    <div
+                      style={{
+                        marginTop: '24px',
+                        paddingTop: '22px',
+                        borderTop: '1px solid var(--hl)',
+                      }}
+                    >
+                      <span className="m" style={{ display: 'block', marginBottom: '10px', fontSize: '10.5px', letterSpacing: '0.1em' }}>
                         About this game
                       </span>
-                      <p className="detail-prose" style={{ color: '#B0B0B8', whiteSpace: 'pre-line', lineHeight: 1.65, fontSize: '15px' }}>
-                        {cleanFormatting(
-                          game.aboutGame ||
-                          game.steamDescription ||
-                          game.description ||
-                          `${cleanDisplayTitle(game.title)} is currently available for free claim on ${getStoreDisplayName(game.platform || game.source)}. Add it to your collection before the promotion concludes.`
-                        )}
+                      <p className="detail-prose" style={{ margin: 0, color: '#B4B4BC', whiteSpace: 'pre-line', lineHeight: 1.65, fontSize: '15px' }}>
+                        {cleanFormatting((() => {
+                          const titleNorm = String(game.title || '').trim().toLowerCase();
+                          const aboutStr = String(game.aboutGame || '').trim();
+                          const hasRealAbout = Boolean(aboutStr && aboutStr.toLowerCase() !== titleNorm && aboutStr.length > titleNorm.length + 5);
+                          return (
+                            (hasRealAbout ? aboutStr : '') ||
+                            game.steamDescription ||
+                            (game.description && game.description.trim().toLowerCase() !== titleNorm ? game.description : '') ||
+                            aboutStr ||
+                            `${cleanDisplayTitle(game.title, Boolean(game.hasAdminOverride || game.isCustomAdmin))} is currently available for free claim on ${getStoreDisplayName(game.platform || game.source)}. Add it to your collection before the promotion concludes.`
+                          );
+                        })())}
                       </p>
                     </div>
 
                     {/* HOW TO CLAIM */}
                     {(game.claimSteps && game.claimSteps.length > 0) || game.instructions ? (
-                      <div style={{ marginTop: '24px' }}>
-                        <span className="m" style={{ display: 'block', marginBottom: '8px' }}>
+                      <div
+                        style={{
+                          marginTop: '24px',
+                          paddingTop: '22px',
+                          borderTop: '1px solid var(--hl)',
+                        }}
+                      >
+                        <span className="m" style={{ display: 'block', marginBottom: '12px', fontSize: '10.5px', letterSpacing: '0.1em' }}>
                           How to claim
                         </span>
-                        {game.claimSteps && game.claimSteps.length > 0 && !(game as any).isCustomAdmin ? (
-                          <ol style={{ margin: 0, paddingLeft: '18px', color: 'var(--tx)', lineHeight: 1.65, fontSize: '14.5px' }}>
-                            {game.claimSteps.map((step, i) => (
-                              <li key={i} style={{ marginBottom: '4px' }}>
-                                {cleanFormatting(step)}
-                              </li>
-                            ))}
-                          </ol>
-                        ) : (
-                          <p className="detail-prose" style={{ color: 'var(--tx)', whiteSpace: 'pre-line' }}>
-                            {cleanFormatting(game.instructions || '')}
-                          </p>
-                        )}
+                        {(() => {
+                          const stepsList =
+                            game.claimSteps && game.claimSteps.length > 0 && !(game as any).isCustomAdmin
+                              ? game.claimSteps
+                              : String(game.instructions || '')
+                                  .split(/\r?\n+/)
+                                  .map((line) => line.replace(/^\s*\d+[.)]\s*/, '').trim())
+                                  .filter(Boolean);
+                          if (stepsList.length === 0) return null;
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column' }}>
+                              {stepsList.map((step, i) => (
+                                <div
+                                  key={i}
+                                  style={{
+                                    display: 'grid',
+                                    gridTemplateColumns: '28px minmax(0, 1fr)',
+                                    gap: '12px',
+                                    alignItems: 'baseline',
+                                    padding: '11px 0',
+                                    borderTop: i === 0 ? 'none' : '1px solid #161618',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+                                      fontSize: '11.5px',
+                                      fontWeight: 700,
+                                      color: '#34D399',
+                                      letterSpacing: '0.04em',
+                                    }}
+                                  >
+                                    {String(i + 1).padStart(2, '0')}
+                                  </span>
+                                  <span style={{ color: '#EDEDEB', fontSize: '14.5px', lineHeight: 1.55 }}>
+                                    {cleanFormatting(step)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
                       </div>
                     ) : null}
                   </div>
@@ -4194,7 +4402,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                         letterSpacing: '-0.02em',
                       }}
                     >
-                      {cleanDisplayTitle(game.title)}
+                      {cleanDisplayTitle(game.title, Boolean(game.hasAdminOverride || game.isCustomAdmin))}
                     </h1>
 
                     {/* RATING: Plain text under title, unboxed, not clickable, reviews same size as % */}
@@ -4431,6 +4639,29 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                                 This game will become free to keep forever once the countdown reaches zero.
                               </span>
                             </div>
+                            {game.steamUrl && (
+                              <div style={{ textAlign: 'center', marginTop: '12px' }}>
+                                <a
+                                  href={game.steamUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{
+                                    fontSize: '13px',
+                                    color: 'var(--mu)',
+                                    textDecoration: 'none',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                    transition: 'color 0.2s',
+                                  }}
+                                  onMouseEnter={(e) => (e.currentTarget.style.color = '#EDEDEB')}
+                                  onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mu)')}
+                                >
+                                  <StoreLogo store="steam" size={13} />
+                                  <span>View on Steam</span>
+                                </a>
+                              </div>
+                            )}
                           </div>
                         );
                       }
@@ -4460,9 +4691,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
                                 setPendingClaimDealId(game.id);
                               }}
                             >
-                              {game.isEntryRequired || game.claimMethod === 'tasks'
-                                ? 'Enter Giveaway'
-                                : `Claim on ${getStoreDisplayName(game.platform || game.source)}`}
+                              {getClaimCtaLabel(game)}
                             </a>
                           )}
 
@@ -4925,7 +5154,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               </span>
               <br />
               <span style={{ color: 'var(--mu)' }}>
-                Add {cleanDisplayTitle(pendingDeal.title)} to your Vault to track your games and savings.
+                Add {cleanDisplayTitle(pendingDeal.title, Boolean(pendingDeal.hasAdminOverride || pendingDeal.isCustomAdmin))} to your Vault to track your games and savings.
               </span>
             </span>
             <span className="row" style={{ gap: '12px' }}>
@@ -4938,7 +5167,7 @@ export default function DesktopWebApp({ onSwitchToMobile }: { onSwitchToMobile?:
               <button
                 className="btn"
                 onClick={async () => {
-                  const claimedTitle = cleanDisplayTitle(pendingDeal.title);
+                  const claimedTitle = cleanDisplayTitle(pendingDeal.title, Boolean(pendingDeal.hasAdminOverride || pendingDeal.isCustomAdmin));
                   await dealsStore.claimDeal(pendingDeal);
                   setPendingClaimDealId(null);
                   if (!hasNotifPermission) {

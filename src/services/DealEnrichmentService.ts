@@ -143,18 +143,16 @@ class DealEnrichmentService {
         url: (deal.url && !deal.url.includes('reddit.com')) ? deal.url : (cached.url || deal.url),
         steamUrl: cached.steamUrl || deal.steamUrl || (cached.url?.includes('steampowered.com') ? cached.url : undefined),
         expiryStatus: isExpiredFromFlair ? 'EXPIRED' : (deal.expiryStatus ?? cached.expiryStatus),
-        claimMethod: (deal.source === 'gamerpower' || deal.id.startsWith('gp_') || (deal.url && deal.url.includes('gamerpower.com')))
-          ? 'one_click'
-          : (isTaskFromFlair
-              ? 'tasks'
-              : determineClaimMethod(
-                  cached.instructions || deal.instructions || '',
-                  deal.title,
-                  deal.platform,
-                  (deal.url && !deal.url.includes('reddit.com')) ? deal.url : (cached.url || deal.url),
-                  deal.id,
-                  deal.source
-                )),
+        claimMethod: (isTaskFromFlair || deal.claimMethod === 'tasks')
+          ? 'tasks'
+          : determineClaimMethod(
+              cached.instructions || deal.instructions || cached.description || deal.description || '',
+              deal.title,
+              deal.platform,
+              (deal.url && !deal.url.includes('reddit.com')) ? deal.url : (cached.url || deal.url),
+              deal.id,
+              deal.source
+            ),
         // Always prefer live API values for mutable counters/dates so stale
         // DealCache (24 h TTL) never buries fresher GamerPower data.
         claimedUsers: deal.claimedUsers ?? cached.claimedUsers,

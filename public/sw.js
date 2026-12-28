@@ -1,5 +1,5 @@
 // Claimr Web PWA Service Worker (App Shell Cache, Stale-While-Revalidate Feed, Offline Fallback)
-const SHELL_CACHE_NAME = 'claimr-shell-v29';
+const SHELL_CACHE_NAME = 'claimr-shell-v31';
 const FEED_CACHE_NAME = 'claimr-feed-v3';
 
 const APP_SHELL_ASSETS = [
@@ -446,32 +446,90 @@ self.addEventListener('push', (event) => {
   const isDlc = !isAnnouncement && (rawType.includes('dlc') || rawReddit.toLowerCase().includes('dlc') || rawTitle.toLowerCase().includes('dlc'));
   const isBeta = !isAnnouncement && (rawType.includes('beta') || rawReddit.toLowerCase().includes('beta') || rawTitle.toLowerCase().includes('beta'));
 
-  let displayTitle = '';
-  // If the payload is an announcement or already includes a structured title like "Steam key on Gleam" or "Free on Steam", respect it
+  let storeLabel = '';
+  let compactLabel = '';
   if (isAnnouncement) {
-    displayTitle = stripEmojis(rawTitle || gameTitle || 'Claimr');
-  } else if (rawTitle.includes(' on ') || rawTitle.startsWith('Free on ') || rawTitle.includes('key on')) {
-    displayTitle = stripEmojis(rawTitle);
+    storeLabel = 'Claimr';
+    compactLabel = 'Claimr';
   } else if (!isDirect && isTask) {
     const keyPrefix = (platform && platform.toLowerCase() !== 'pc' && platform.toLowerCase() !== actualHost.toLowerCase())
       ? `${platform} `
       : '';
-    if (isDlc) displayTitle = `${keyPrefix}DLC key on ${actualHost}`;
-    else if (isBeta) displayTitle = `${keyPrefix}Beta on ${actualHost}`;
-    else displayTitle = `${keyPrefix}key on ${actualHost}`;
+    if (isDlc) {
+      storeLabel = `${keyPrefix}DLC Key on ${actualHost}`;
+      compactLabel = `${keyPrefix}DLC Key`;
+    } else if (isBeta) {
+      storeLabel = `${keyPrefix}Beta on ${actualHost}`;
+      compactLabel = `${keyPrefix}Beta`;
+    } else {
+      storeLabel = `${keyPrefix}Key on ${actualHost}`;
+      compactLabel = `${keyPrefix}Key`;
+    }
   } else {
     const displayHost = isDirect ? actualHost : (actualHost || platform || 'Steam');
-    if (isDlc) displayTitle = `Free DLC on ${displayHost}`;
-    else if (isBeta) displayTitle = `Beta on ${displayHost}`;
-    else displayTitle = `Free on ${displayHost}`;
+    const shortHost = displayHost.replace(/^Epic Games$/i, 'Epic').replace(/^Epic Games Mobile$/i, 'Epic Mobile').replace(/^PlayStation$/i, 'PS');
+    if (isDlc) {
+      storeLabel = `Free DLC on ${displayHost}`;
+      compactLabel = `DLC · ${shortHost}`;
+    } else if (isBeta) {
+      storeLabel = `Beta on ${displayHost}`;
+      compactLabel = `Beta · ${shortHost}`;
+    } else {
+      storeLabel = `Free on ${displayHost}`;
+      compactLabel = `Free · ${shortHost}`;
+    }
   }
 
-  // Display body: Clean game title + Tasks required tag (exact mirror of Android app)
-  let displayBody = isAnnouncement ? stripEmojis(rawBody || gameTitle) : gameTitle;
-  if (isTask) {
-    if (!displayBody.toLowerCase().includes('task')) {
-      displayBody += ' · Tasks required';
-    }
+  function buildLockscreenTitle(name, fullSuffix, shortSuffix, maxLen = 44) {
+    const cleanName = String(name || '').trim();
+    const full = `${cleanName} · ${fullSuffix}`;
+    if (full.length <= maxLen) return full;
+    const withShort = `${cleanName} · ${shortSuffix}`;
+    if (withShort.length <= maxLen) return withShort;
+    const avail = Math.max(12, maxLen - shortSuffix.length - 4); // " · " + "…"
+    let trimmed = cleanName.slice(0, avail);
+    const lastSpace = trimmed.lastIndexOf(' ');
+    if (lastSpace >= Math.floor(avail * 0.55)) trimmed = trimmed.slice(0, lastSpace);
+    return `${trimmed.replace(/[\s,;:–—-]+$/, '')}… · ${shortSuffix}`;
+  }
+
+  function clampBodyText(text, suffix = '', maxLen = 110) {
+    const cleanText = String(text || '').trim();
+    const room = Math.max(20, maxLen - suffix.length);
+    if (cleanText.length <= room) return cleanText + suffix;
+    let trimmed = cleanText.slice(0, room - 1);
+    const lastSpace = trimmed.lastIndexOf(' ');
+    if (lastSpace >= Math.floor(room * 0.6)) trimmed = trimmed.slice(0, lastSpace);
+    return trimmed.replace(/[\s,;:–—-]+$/, '') + '…' + suffix;
+  }
+
+  // Title leads with the game name + store badge; Body shows the rich AI tagline / quick take / verified price
+  const richBodyCandidate = stripEmojis(rawBody || parsed.pushTagline || parsed.quickTake || '');
+  const isDuplicateTitleBody = Boolean(
+    richBodyCandidate &&
+    cleanTitleForMatching(richBodyCandidate) &&
+    cleanTitleForMatching(richBodyCandidate) === cleanTitleForMatching(gameTitle)
+  );
+  const hasRichBody = Boolean(richBodyCandidate && !isDuplicateTitleBody);
+
+  let displayTitle = '';
+  if (isAnnouncement) {
+    displayTitle = stripEmojis(rawTitle || gameTitle || 'Claimr');
+  } else if (hasRichBody) {
+    displayTitle = buildLockscreenTitle(gameTitle, storeLabel, compactLabel, 44);
+  } else {
+    displayTitle = storeLabel;
+  }
+
+  let displayBody = '';
+  const needsTasksSuffix = Boolean(!isAnnouncement && isTask && !(hasRichBody ? richBodyCandidate : gameTitle).toLowerCase().includes('task') && !(hasRichBody ? richBodyCandidate : gameTitle).toLowerCase().includes('quest'));
+  const tasksSuffix = needsTasksSuffix ? ' · Tasks required' : '';
+  if (isAnnouncement) {
+    displayBody = stripEmojis(rawBody || gameTitle);
+  } else if (hasRichBody) {
+    displayBody = clampBodyText(richBodyCandidate, tasksSuffix, 110);
+  } else {
+    displayBody = clampBodyText(gameTitle, tasksSuffix, 110);
   }
 
   const normTagTitle = cleanTitleForMatching(gameTitle);

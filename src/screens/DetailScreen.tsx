@@ -50,6 +50,7 @@ import {
   formatDisplayDate,
   isBogusGiveawayDate,
   cleanReviewScoreLabel,
+  getClaimCtaLabel,
 } from '../utils/dealUtils';
 import { searchSteamAppId, enrichSteamDeal, fetchSteamSpyPlaytime, fetchExactStoreReleaseDate, getStoreIdentifier, storeReleaseDateCache } from '../services/SteamGamesEnricher';
 import { extractEpicSlug } from '../services/EpicGamesEnricher';
@@ -1951,17 +1952,13 @@ export default function DetailScreen({ deal, onClose, onClaimed }: DetailScreenP
                 onPressOut={ctaBtnPress.onPressOut}
                 style={[styles.ctaBtn, styles.ctaBtnUnclaimed]}
                 accessibilityRole="button"
-                accessibilityLabel={`Claim on ${currentDeal.platform || hostInfo.host || 'Store'}`}
+                accessibilityLabel={isUpcomingPromo ? `View on ${currentDeal.platform || 'Epic Games'}` : getClaimCtaLabel(currentDeal)}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
                   <Text style={[styles.ctaBtnText, styles.ctaBtnTextUnclaimed]}>
                     {isUpcomingPromo
                       ? `View on ${currentDeal.platform || 'Epic Games'} ↗`
-                      : hostInfo.isTaskHost
-                        ? `Enter on ${hostInfo.host}`
-                        : isPrimeDeal
-                          ? 'Claim on Prime Gaming'
-                          : `Claim on ${currentDeal.platform || hostInfo.host || 'Store'}`}
+                      : getClaimCtaLabel(currentDeal)}
                   </Text>
                 </View>
               </Pressable>

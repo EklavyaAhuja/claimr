@@ -183,7 +183,7 @@ const CompactDealRow = React.memo(function CompactDealRow({
         pressed && styles.compactRowPressed,
       ]}
       accessibilityRole="button"
-      accessibilityLabel={`${cleanDisplayTitle(deal.title)}, ${timeLeft}`}
+      accessibilityLabel={`${cleanDisplayTitle(deal.title, Boolean(deal.hasAdminOverride || deal.isCustomAdmin))}, ${timeLeft}`}
     >
       <View style={styles.compactThumbWrap}>
         <GameArtwork
@@ -197,7 +197,7 @@ const CompactDealRow = React.memo(function CompactDealRow({
       </View>
       <View style={styles.compactInfoWrap}>
         <Text numberOfLines={1} style={styles.compactTitle}>
-          {cleanDisplayTitle(deal.title)}
+          {cleanDisplayTitle(deal.title, Boolean(deal.hasAdminOverride || deal.isCustomAdmin))}
         </Text>
         <View style={styles.compactMetaRow}>
           {ratingPercent ? (
@@ -853,7 +853,7 @@ function HomeScreen({
 
                   {/* Row 2: Clean Title (max 2 lines) */}
                   <Text numberOfLines={2} style={styles.heroTitle}>
-                    {cleanDisplayTitle(heroDeal.title)}
+                    {cleanDisplayTitle(heroDeal.title, Boolean(heroDeal.hasAdminOverride || heroDeal.isCustomAdmin))}
                   </Text>
 
                   {/* Prominent Full-Width Countdown Clock with Progress Bar */}
@@ -1007,7 +1007,7 @@ function HomeScreen({
                     )}
                     <View style={styles.upcomingMeta}>
                       <Text numberOfLines={1} style={styles.upcomingTitle}>
-                        {cleanDisplayTitle(game.title)}
+                        {cleanDisplayTitle(game.title, Boolean((game as any).hasAdminOverride || game.deal?.hasAdminOverride || game.deal?.isCustomAdmin))}
                       </Text>
                       <View style={styles.upcomingSub}>
                         <Text style={styles.upcomingStore}>{game.store}</Text>

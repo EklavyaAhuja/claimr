@@ -1,0 +1,43 @@
+# Claimr
+
+> Claimr is an independent, free PC and console game giveaway radar available as a **Web app**, a **native Android app (APK)**, and an **installable iOS & Desktop Progressive Web App (PWA)** — tracking verified 100% free-to-keep promotions across Steam, Epic Games Store, GOG, Amazon Prime Gaming, PlayStation, Xbox, itch.io, and more.
+
+## Where Claimr Is Available
+- **Android App (Native APK):** Free direct download ([Claimr v1.3.0 APK](https://github.com/EklavyaAhuja/claimr/releases/latest/download/claimr-v1.3.0.apk)) with instant native push notifications (FCM).
+- **iOS & Desktop PWA:** Installable Progressive Web App (`manifest.json` + service worker) with full-screen mode and background Web Push alerts (iOS 16.4+ via Safari "Add to Home Screen", Chrome, Edge).
+- **Web App:** Instant access in any browser at [claimr-app.vercel.app](https://claimr-app.vercel.app/) with no account or login required.
+
+## Brand Disambiguation
+- Claimr (`https://claimr-app.vercel.app/`) is a **free video game giveaway tracker** built as an open-source community project (`https://github.com/EklavyaAhuja/claimr`).
+- It is **not affiliated with `claimr.io`** or any crypto/loyalty platform sharing a similar name.
+- It is **not affiliated with, endorsed by, or sponsored by** Valve/Steam, Epic Games, GOG/CD PROJEKT, Amazon Prime Gaming, Sony PlayStation, Microsoft Xbox, or any game publisher. All redemptions happen directly on official storefront pages.
+
+## Key Features
+- Live verified feed of 100% free-to-keep games (filtering out partial sales, temporary free weekends, and low-value clutter)
+- One-click vs. tasks-required labeling on giveaways
+- Real-time countdown timers and expiry tracking
+- Push notifications on Android APK and Web/iOS PWA before drops expire
+- Local Vault to track claimed games and estimated retail value saved (no account, password, or credit card required)
+
+## Main Pages
+- [Landing & Overview](https://claimr-app.vercel.app/): Overview of Claimr, filtering rules, past standout giveaways, and download links.
+- [Free Games Today](https://claimr-app.vercel.app/free-games): Server-rendered index of all active 100% free-to-keep giveaways across every store.
+- [Epic Games Free Games](https://claimr-app.vercel.app/epic-games): Weekly Epic Games Store free PC and mobile games plus upcoming free drops.
+- [Free Steam Games](https://claimr-app.vercel.app/steam): Verified 100%-off Steam games, DLCs, and limited-time key giveaways.
+- [GOG Free Games](https://claimr-app.vercel.app/gog): Limited-time DRM-free GOG giveaways.
+- [Ending Soon](https://claimr-app.vercel.app/ending-soon): Active free game giveaways sorted by soonest expiry.
+- [Home](https://claimr-app.vercel.app/home): Featured spotlight of the best live free game right now.
+- [Live Feed](https://claimr-app.vercel.app/feed): Full filterable interactive app feed across supported storefronts.
+- [RSS Feed](https://claimr-app.vercel.app/rss.xml): Live RSS 2.0 feed of active free game giveaways for RSS readers and Discord webhooks.
+- [XML Sitemap](https://claimr-app.vercel.app/sitemap.xml): Dynamic sitemap including platform pages and live giveaway pages.
+
+## Community & Downloads
+- Android APK (Latest Release): https://github.com/EklavyaAhuja/claimr/releases/latest/download/claimr-v1.3.0.apk
+- GitHub Repository: https://github.com/EklavyaAhuja/claimr
+- Discord Community: https://discord.gg/gMATmybhk5
+- Support (Ko-fi): https://ko-fi.com/eklavyaahuja
+
+## Frequently Asked Questions
+- **Is Claimr free?** Yes. Free to use on web, Android, and iOS PWA with no Claimr account required.
+- **Does Claimr host or pirate games?** No. Claimr only links to official storefront checkout pages for legitimate 100% free promotions.
+- **What platforms are supported?** Steam, Epic Games Store, GOG, Amazon Prime Gaming, itch.io, Ubisoft, PlayStation, Xbox, Stove, and Alienware Arena.

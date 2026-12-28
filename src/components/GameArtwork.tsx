@@ -78,8 +78,18 @@ export const GameArtworkComponent: React.FC<GameArtworkProps> = ({
       }
     };
 
+    if ((deal as any)?.imageCleared) {
+      return list;
+    }
+
+    const isAdminCurated = Boolean((deal as any)?.hasAdminOverride || (deal as any)?.isCustomAdmin);
+
     if (format === 'portrait') {
       if (deal?.resolvedPoster) add(deal.resolvedPoster);
+      if (isAdminCurated) {
+        if (deal?.resolvedImage) add(deal.resolvedImage);
+        if (deal?.image) add(deal.image);
+      }
       if (uri && isValidArtworkUrl(uri)) add(uri);
       if (deal) {
         const chain = getArtSourceChain(deal, format);
@@ -91,6 +101,7 @@ export const GameArtworkComponent: React.FC<GameArtworkProps> = ({
     } else {
       // STRICTLY WIDE / LANDSCAPE
       if (deal?.resolvedImage && !isPortraitUrl(deal.resolvedImage)) add(deal.resolvedImage);
+      if (isAdminCurated && deal?.image && !isPortraitUrl(deal.image)) add(deal.image);
       if (uri && isValidArtworkUrl(uri) && !isPortraitUrl(uri)) add(uri);
       if (deal) {
         const chain = getArtSourceChain(deal, format);

@@ -19,6 +19,7 @@ import {
   syncWebPushPreferences,
   getNotificationPermissionStatus,
 } from '../services/notificationService';
+import { sendDailyPing } from '../services/usageAnalytics';
 import { getSavedName, saveName } from './OnboardingScreen';
 import StoreIcon from '../components/StoreIcon';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -319,7 +320,11 @@ function SettingsScreen({
     if (granted) {
       setDevicePermission('granted');
       if (Platform.OS === 'web') {
-        registerWebPushSubscription().catch(() => {});
+        registerWebPushSubscription().then((ok) => {
+          if (ok) sendDailyPing(true);
+        }).catch(() => {});
+      } else {
+        sendDailyPing(true);
       }
       updateSettings({ notificationsEnabled: true });
     } else {
@@ -358,7 +363,9 @@ function SettingsScreen({
       if (updates.notificationsEnabled && !settings.notificationsEnabled) {
         const granted = await requestNotificationPermissions();
         if (granted && Platform.OS === 'web') {
-          registerWebPushSubscription().catch(() => {});
+          registerWebPushSubscription().then((ok) => {
+            if (ok) sendDailyPing(true);
+          }).catch(() => {});
         }
       } else if (
         Platform.OS === 'web' &&

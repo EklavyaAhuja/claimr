@@ -38,8 +38,9 @@ import { Ionicons } from '@expo/vector-icons';
 import { HomeSkeleton } from './src/components/LootSkeleton';
 import WebLandingWrapper from './src/components/WebLandingWrapper';
 const DesktopWebApp = React.lazy(() => import('./src/components/DesktopWebApp'));
-const ClaimrLandingPage = React.lazy(() => import('./src/components/ClaimrLandingPage'));
+const FollowArtLanding = React.lazy(() => import('./src/components/FollowArtLanding'));
 import { useSafeAreaInsets } from './src/utils/useSafeAreaInsets';
+import { getDealSlug } from './src/utils/dealUtils';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import PendingClaimFloatingToast from './src/components/PendingClaimFloatingToast';
 const OpeningAnimation = React.lazy(() => import('./src/components/OpeningAnimation'));
@@ -149,9 +150,13 @@ export function MainApp() {
       try {
         localStorage.removeItem('claimr_active_tab');
       } catch {}
-      const hash = window.location.hash.replace('#', '').toLowerCase();
+      const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase().split('/')[0];
       if (['home', 'feed', 'vault', 'alerts', 'settings'].includes(hash)) {
         return hash as any;
+      }
+      const pathRoot = (window.location.pathname || '/').replace(/^\/+/, '').toLowerCase().split('/')[0];
+      if (['home', 'feed', 'vault', 'alerts', 'settings'].includes(pathRoot)) {
+        return pathRoot as any;
       }
     }
     return 'home';
@@ -195,8 +200,10 @@ export function MainApp() {
     if (typeof window !== 'undefined') {
       const hash = (window.location.hash || '').replace(/^#\/?/, '').toLowerCase();
       const root = hash.split('/')[0];
-      // If direct deep link to app tab or deal, skip landing page
-      if (['app', 'home', 'feed', 'vault', 'alerts', 'settings', 'game', 'prime'].includes(root)) {
+      const pathRoot = (window.location.pathname || '/').replace(/^\/+/, '').toLowerCase().split('/')[0];
+      // If direct deep link to app tab or deal (clean path or legacy hash), skip landing page
+      if (['app', 'home', 'feed', 'vault', 'alerts', 'settings', 'game', 'prime'].includes(root) ||
+          ['app', 'home', 'feed', 'vault', 'alerts', 'settings', 'game', 'prime'].includes(pathRoot)) {
         return false;
       }
       const searchParams = new URLSearchParams(window.location.search);
@@ -487,6 +494,9 @@ export function MainApp() {
       if (granted) {
         console.log('Notifications permissions granted.');
         Promise.allSettled([seedInitialSeenPosts(), registerBackgroundFetch()]).catch(() => {});
+        if (Platform.OS !== 'web') {
+          sendDailyPing(true);
+        }
       }
 
       if (Platform.OS !== 'web') {
@@ -494,7 +504,9 @@ export function MainApp() {
       }
 
       if (Platform.OS === 'web') {
-        registerWebPushSubscription().catch(() => {});
+        registerWebPushSubscription().then((ok) => {
+          if (ok) sendDailyPing(true);
+        }).catch(() => {});
         startWebDealPoller(() => setUnreadAlertsCount((prev) => prev + 1));
         syncPendingPwaAlerts().then(() => {
           AsyncStorage.getItem('fgf_unread_alerts_count').then((cnt) => {
@@ -797,8 +809,9 @@ export function MainApp() {
 
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       try {
-        if (window.location.hash.replace('#', '').toLowerCase() !== tab) {
-          window.history.replaceState(window.history.state, '', `#${tab}`);
+        const targetPath = `/${tab}`;
+        if (window.location.pathname !== targetPath || window.location.hash) {
+          window.history.replaceState(window.history.state, '', targetPath);
         }
       } catch {}
     }
@@ -839,22 +852,39 @@ export function MainApp() {
         setActiveDetailDeal(null);
         return;
       }
-      const rawHash = window.location.hash.replace('#', '');
+      const rawHash = window.location.hash.replace(/^#\/?/, '');
       const hash = rawHash.toLowerCase();
+      const rawPath = (window.location.pathname || '').replace(/\/+$/, '').toLowerCase();
+      const pathParts = (window.location.pathname || '/').split('/').filter(Boolean);
+      const pathRoot = (pathParts[0] || '').toLowerCase();
 
-      if (rawHash === 'landing') {
+      if (rawPath === '/landing' || hash === 'gallery' || hash === 'landing') {
+        try { window.history.replaceState({}, '', '/'); } catch (_) {}
         setShowMobileLanding(true);
         return;
       }
 
-      if (['app', 'home', 'feed', 'vault', 'alerts', 'settings'].includes(hash) || rawHash.startsWith('game/') || rawHash.startsWith('prime')) {
+      if (rawPath === '' || rawPath === '/') {
+        if (!hash && !isPWAStandalone) {
+          setShowMobileLanding(true);
+          return;
+        }
+      }
+
+      if (['app', 'home', 'feed', 'vault', 'alerts', 'settings'].includes(hash) ||
+          ['app', 'home', 'feed', 'vault', 'alerts', 'settings'].includes(pathRoot) ||
+          rawHash.startsWith('game/') || pathRoot === 'game' ||
+          rawHash.startsWith('prime') || pathRoot === 'prime') {
         setShowMobileLanding(false);
       }
 
-      if (hash && ['home', 'feed', 'vault', 'alerts', 'settings'].includes(hash)) {
-        handleTabChange(hash as any);
-      } else if (rawHash.startsWith('game/')) {
-        const dealId = rawHash.slice(5);
+      const resolvedTab = ['home', 'feed', 'vault', 'alerts', 'settings'].includes(hash)
+        ? hash
+        : (['home', 'feed', 'vault', 'alerts', 'settings'].includes(pathRoot) ? pathRoot : '');
+      if (resolvedTab) {
+        handleTabChange(resolvedTab as any);
+      } else if (rawHash.startsWith('game/') || (pathRoot === 'game' && pathParts[1])) {
+        const dealId = rawHash.startsWith('game/') ? rawHash.slice(5) : pathParts[1];
         const cached = dealsStore.getDealById(dealId);
         if (cached) {
           setActiveDetailDeal(cached);
@@ -866,7 +896,7 @@ export function MainApp() {
             }
           });
         }
-      } else if (rawHash.startsWith('prime')) {
+      } else if (rawHash.startsWith('prime') || pathRoot === 'prime') {
         setActiveDetailDeal(dealsStore.getPrimeNoticeDeal());
       }
     };
@@ -887,6 +917,46 @@ export function MainApp() {
     dealsStore.unclaimDeal(dealId);
   }, []);
 
+  // Keep <link rel="canonical"> and document.title in sync per route on mobile web
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    const base = 'https://claimr-app.vercel.app';
+    let canonical = `${base}/`;
+    let title = 'Claimr — Free Games Found | Steam, Epic & GOG Giveaway Radar';
+    if (showMobileLanding && !isPWAStandalone) {
+      canonical = `${base}/`;
+      title = 'Claimr — Free Games Found | Steam, Epic & GOG Giveaway Radar';
+    } else if (activeDetailDeal?.id) {
+      canonical = `${base}/game/${encodeURIComponent(getDealSlug(activeDetailDeal))}`;
+      title = activeDetailDeal.title
+        ? `${activeDetailDeal.title} — Free Game | Claimr`
+        : 'Free Game Deal | Claimr';
+    } else if (activeTab === 'home') {
+      canonical = `${base}/home`;
+      title = 'Home — Best Free Game Right Now | Claimr';
+    } else if (activeTab === 'feed') {
+      canonical = `${base}/feed`;
+      title = 'Live Free Games Feed — Steam, Epic & GOG | Claimr';
+    } else if (activeTab === 'vault') {
+      canonical = `${base}/vault`;
+      title = 'Your Vault — Claimed Games & Savings | Claimr';
+    } else if (activeTab === 'alerts') {
+      canonical = `${base}/alerts`;
+      title = 'Giveaway Alerts & Notifications | Claimr';
+    } else if (activeTab === 'settings') {
+      canonical = `${base}/settings`;
+      title = 'Settings | Claimr';
+    }
+    document.title = title;
+    let link = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'canonical';
+      document.head.appendChild(link);
+    }
+    link.href = canonical;
+  }, [showMobileLanding, isPWAStandalone, activeTab, activeDetailDeal]);
+
   const handleUpdateUserName = useCallback((name: string) => {
     setUserName(name);
   }, []);
@@ -899,7 +969,7 @@ export function MainApp() {
 
   if (isDesktop) {
     return (
-      <React.Suspense fallback={<View style={{ flex: 1, backgroundColor: '#000000' }} />}>
+      <React.Suspense fallback={<View style={{ flex: 1, backgroundColor: '#053826' }} />}>
         <DesktopWebApp onSwitchToMobile={() => setPreferMobileView(true)} />
       </React.Suspense>
     );
@@ -907,20 +977,16 @@ export function MainApp() {
 
   // Mobile Web Browser (not standalone PWA): Show landing page first with "Launch App" button
   if (Platform.OS === 'web' && !isPWAStandalone && showMobileLanding) {
-    const activeDeals = dealsStore.getActiveDeals();
-    const totalSavings = activeDeals.reduce((sum, d) => {
-      const priceNum = typeof d.originalPrice === 'number' ? d.originalPrice : (parseFloat(String(d.originalPrice || '').replace(/[^0-9.]/g, '')) || 0);
-      return sum + priceNum;
-    }, 0);
     return (
-      <React.Suspense fallback={<View style={{ flex: 1, backgroundColor: '#000000' }} />}>
-        <ClaimrLandingPage
+      <React.Suspense fallback={<View style={{ flex: 1, backgroundColor: '#053826' }} />}>
+        <FollowArtLanding
           onLaunchApp={() => {
             setShowMobileLanding(false);
             sendDailyPing();
+            handleTabChange('home' as any);
             dealsStore.sync(false).catch(() => {});
             if (typeof window !== 'undefined') {
-              window.location.hash = 'app';
+              try { window.history.pushState({}, '', '/home'); } catch (_) {}
             }
           }}
           onNavigate={(tab) => {
@@ -928,11 +994,9 @@ export function MainApp() {
             sendDailyPing();
             handleTabChange(tab as any);
             if (typeof window !== 'undefined') {
-              window.location.hash = tab;
+              try { window.history.pushState({}, '', `/${tab}`); } catch (_) {}
             }
           }}
-          activeDealsCount={activeDeals.length}
-          totalSavingsValue={totalSavings}
         />
       </React.Suspense>
     );

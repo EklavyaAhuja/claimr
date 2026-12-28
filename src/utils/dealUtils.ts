@@ -42,8 +42,18 @@ export function normalizeEpicEndDate(rawDate?: string | null): string | null {
   if (!rawDate || rawDate.trim() === '' || rawDate.toUpperCase() === 'N/A') {
     return null;
   }
-  const match = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const s = rawDate.trim();
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
   if (match) {
+    const hasTime = match[4] !== undefined;
+    const hh = Number(match[4]);
+    const mm = Number(match[5]);
+    const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+    const isPlaceholderClock = !hasTime || (!hasTz && ((hh === 23 && mm === 59) || (hh === 0 && mm === 0)));
+    if (!isPlaceholderClock) {
+      const parsed = parseDateToMs(s);
+      if (!isNaN(parsed)) return new Date(parsed).toISOString();
+    }
     const year = parseInt(match[1], 10);
     const month = parseInt(match[2], 10) - 1;
     const day = parseInt(match[3], 10);
@@ -274,7 +284,6 @@ export const getTimeLeft = (endDate: string | null | undefined, platform?: strin
     return "No expiry";
   }
 
-  const isEpic = !!(platform && (platform.toLowerCase().includes('epic') || platform.toLowerCase().includes('epic games')));
   const endTime = parseDateToMs(endDate);
   if (isNaN(endTime)) return "No expiry";
 
@@ -283,13 +292,8 @@ export const getTimeLeft = (endDate: string | null | undefined, platform?: strin
 
   if (diffMs <= 0) return "Expired";
 
-  let diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+  const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
   const diffMinutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
-
-  // Cap at 7 days (168 hours) if it's an Epic Games weekly giveaway
-  if (isEpic && diffHours > 168) {
-    diffHours = 168;
-  }
 
   if (diffHours >= 24) {
     const days = Math.floor(diffHours / 24);
@@ -446,6 +450,33 @@ export function getStoreDisplayName(dealOrPlatform?: any): string {
   return (deal?.platform || deal?.source || 'Game').split('/')[0].trim();
 }
 
+const KEY_STORE_OR_TASK_HOSTS = [
+  'alienware',
+  'steelseries',
+  'gaming.lenovo.com',
+  'lenovo legion',
+  'gleam.io',
+  'gleam',
+  'givee.club',
+  'givee',
+  'keylol',
+  'grabfreegame',
+  'opiumpulses',
+  'gamehag',
+  'giveaway.su',
+  'giveawaysu',
+  'simplo.gg',
+  'fanatical.com',
+  'humblebundle.com',
+  'greenmangaming.com',
+  'gamesplanet.com',
+  'wingamestore.com',
+  'focus-entmt.com',
+];
+
+const TASK_REQUIREMENT_PATTERN =
+  /\b(?:link\s+(?:a\s+valid\s+|your\s+)?(?:steam|epic|gog|twitch|discord|ubisoft|ea)\s+account|steam\s+linking|subscribe\s+to\s+(?:their|our|the)?\s*newsletter|newsletter\s+(?:subscription|sign[- ]?up)|redeem\s+(?:your\s+)?(?:steam|epic|gog)\s+key|activate\s+a\s+product\s+on\s+steam)\b|\[tasks\]|\(tasks\)/i;
+
 export function isThirdPartyTaskHost(dealOrText: any): boolean {
   if (!dealOrText) return false;
   let text = '';
@@ -457,29 +488,12 @@ export function isThirdPartyTaskHost(dealOrText: any): boolean {
     const title = (dealOrText.title || '').toLowerCase();
     const desc = (dealOrText.description || '').toLowerCase();
     const inst = (dealOrText.instructions || '').toLowerCase();
-    const url = (dealOrText.open_giveaway_url || dealOrText.giveawayUrl || dealOrText.url || '').toLowerCase();
-    text = `${plat} ${plats} ${title} ${desc} ${inst} ${url}`;
+    const steps = Array.isArray(dealOrText.claimSteps) ? dealOrText.claimSteps.join(' ').toLowerCase() : '';
+    const url = (dealOrText.open_giveaway_url || dealOrText.giveawayUrl || dealOrText.url || dealOrText.storeUrl || '').toLowerCase();
+    text = `${plat} ${plats} ${title} ${desc} ${inst} ${steps} ${url}`;
   }
 
-  const externalHosts = [
-    'alienware',
-    'steelseries',
-    'gaming.lenovo.com',
-    'lenovo legion',
-    'gleam.io',
-    'gleam',
-    'givee.club',
-    'givee',
-    'keylol',
-    'grabfreegame',
-    'opiumpulses',
-    'gamehag',
-    'giveaway.su',
-    'giveawaysu',
-    'simplo.gg',
-  ];
-
-  return externalHosts.some((h) => text.includes(h));
+  return KEY_STORE_OR_TASK_HOSTS.some((h) => text.includes(h));
 }
 
 const JUNK_TASK_HOSTS = [
@@ -842,8 +856,8 @@ export function determineClaimMethod(
   source?: string
 ): "one_click" | "tasks" | "unknown" {
   const combinedText = `${instructions} ${title} ${platforms} ${url}`;
-  // 1. External task host (Alienware Arena, SteelSeries, Gleam, Givee, Lenovo, etc.)
-  if (isThirdPartyTaskHost(combinedText)) {
+  // 1. External key/task host or explicit account-linking / newsletter / key-redemption steps -> tasks
+  if (isThirdPartyTaskHost(combinedText) || TASK_REQUIREMENT_PATTERN.test(combinedText)) {
     return "tasks";
   }
 
@@ -854,7 +868,7 @@ export function determineClaimMethod(
     return "one_click";
   }
 
-  // 3. GamerPower, FreeToKeep, and Epic promotions not on third-party task hosts are one-click
+  // 3. Direct portal offers that aren't on external key/task hosts
   if (
     source === 'gamerpower' ||
     source === 'freetokeep' ||
@@ -1366,7 +1380,7 @@ export function isValidArtworkUrl(url?: string | null): boolean {
   return true;
 }
 
-export function cleanDisplayTitle(rawTitle?: string | null): string {
+export function cleanDisplayTitle(rawTitle?: string | null, preserveAdmin = false): string {
   if (rawTitle === null || rawTitle === undefined) return '';
   let title = typeof rawTitle === 'string' ? rawTitle : String(rawTitle);
   title = title
@@ -1375,6 +1389,10 @@ export function cleanDisplayTitle(rawTitle?: string | null): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'");
+
+  if (preserveAdmin) {
+    return title.trim();
+  }
 
   // Remove bracket/parentheses store notes: [Steam], (Steam), [GOG], (GOG), [Epic], (Epic Games), [itch.io], etc.
   title = title.replace(/\s*(\[|\()\s*(Steam|GOG|Epic Games|Epic|itch\.io|itch|PlayStation|PS[45]|Xbox|Ubisoft|Apple|Google Play|Stove|Alienware|Gleam|Givee\.club|Indiegala)\s*(\]|\))/gi, '');
@@ -1389,8 +1407,13 @@ export function cleanDisplayTitle(rawTitle?: string | null): string {
   title = title.replace(/\s+(?:Steam|Epic Games|Epic|GOG|itch\.io)\s*$/gi, '');
 
   // Remove GamerPower/giveaway buzzwords: "Giveaway", "Giveaways", "Free"
-  title = title.replace(/\s+(?:giveaways?|giveaway|giveaways)\b/gi, '');
-  title = title.replace(/\s*\(?\s*(?:giveaway|giveaways|free)\s*\)?\s*$/gi, '');
+  // Keep multi-game event titles like "Multiple Game Giveaways" intact instead of leaving "Multiple Game"
+  if (!/\bmultiple\s+games?\s+giveaways?\b/i.test(title) && !/\bgame\s+giveaways\b/i.test(title)) {
+    title = title.replace(/\s+(?:giveaways?|giveaway|giveaways)\b/gi, '');
+    title = title.replace(/\s*\(?\s*(?:giveaway|giveaways|free)\s*\)?\s*$/gi, '');
+  } else {
+    title = title.replace(/\s*\(?\s*free\s*\)?\s*$/gi, '');
+  }
 
   // Remove promotional suffix words: "Discount", "Discounts", "100% off", "Sale", "Promotion", "Special Promotion", "Free to keep"
   title = title.replace(/\s*\(?\s*(?:discounts?|100%\s*off|free\s*to\s*keep|special\s+promotion|promotion|sale)\s*\)?\s*$/gi, '');
@@ -1651,13 +1674,14 @@ export function extractSteamAppId(url?: string | null): string | null {
  */
 export function getGiveawayHostName(deal?: Deal | null): { host: string; isTaskHost: boolean } {
   if (!deal) return { host: 'Store', isTaskHost: false };
-  const target = (deal.giveawayUrl || deal.url || '').toLowerCase();
+  const target = (deal.giveawayUrl || deal.url || deal.storeUrl || '').toLowerCase();
 
-  // GamerPower giveaways are always one-click store drops, never tasks
-  if (deal.source === 'gamerpower' || (deal.id && String(deal.id).startsWith('gp_')) || target.includes('gamerpower.com')) {
-    return { host: deal.platform || 'Store', isTaskHost: false };
-  }
-
+  if (target.includes('fanatical.com')) return { host: 'Fanatical', isTaskHost: true };
+  if (target.includes('humblebundle.com')) return { host: 'Humble Bundle', isTaskHost: true };
+  if (target.includes('greenmangaming.com')) return { host: 'Green Man Gaming', isTaskHost: true };
+  if (target.includes('gamesplanet.com')) return { host: 'Gamesplanet', isTaskHost: true };
+  if (target.includes('wingamestore.com')) return { host: 'WinGameStore', isTaskHost: true };
+  if (target.includes('focus-entmt.com')) return { host: 'Focus Entertainment', isTaskHost: true };
   if (target.includes('gaming.lenovo.com') || target.includes('lenovo')) return { host: 'Lenovo Legion', isTaskHost: true };
   if (target.includes('steelseries.com') || target.includes('steelseries')) return { host: 'SteelSeries', isTaskHost: true };
   if (target.includes('gleam.io') || target.includes('gleam')) return { host: 'Gleam', isTaskHost: true };
@@ -1665,16 +1689,63 @@ export function getGiveawayHostName(deal?: Deal | null): { host: string; isTaskH
   if (target.includes('keylol.com') || target.includes('keylol')) return { host: 'Keylol', isTaskHost: true };
   if (target.includes('grabfreegame')) return { host: 'GrabFreeGame', isTaskHost: true };
   if (target.includes('alienwarearena.com') || target.includes('alienware')) return { host: 'Alienware Arena', isTaskHost: true };
-  if (target.includes('indiegala.com') || target.includes('indiegala')) return { host: 'IndieGala', isTaskHost: false };
+  if (target.includes('indiegala.com') || target.includes('indiegala')) {
+    const platLow = String(deal.platform || '').toLowerCase();
+    return { host: 'IndieGala', isTaskHost: platLow.includes('steam') || deal.claimMethod === 'tasks' };
+  }
   if (target.includes('onstove.com') || target.includes('stove')) return { host: 'Stove', isTaskHost: false };
   if (target.includes('primegaming') || target.includes('gaming.amazon') || target.includes('amazon')) return { host: 'Prime Gaming', isTaskHost: false };
 
-  if (deal.claimMethod === 'tasks') {
+  if (deal.claimMethod === 'tasks' || deal.isEntryRequired) {
     if (deal.entrySiteLabel) return { host: deal.entrySiteLabel, isTaskHost: true };
     return { host: deal.platform || 'Giveaway', isTaskHost: true };
   }
 
   return { host: deal.platform || 'Store', isTaskHost: false };
+}
+
+/**
+ * Produces an accurate, transparent claim button label reflecting the real giveaway destination
+ * and whether external account linking or a third-party key redemption is required.
+ */
+export function getClaimCtaLabel(deal?: Partial<Deal> | null): string {
+  if (!deal) return 'Claim Game';
+  if (deal.id === 'prime-gaming-notice' || deal.isBundleNotice || isPrimeDeal(deal as Deal)) {
+    return 'Claim on Prime Gaming';
+  }
+
+  const targetUrl = String(deal.giveawayUrl || deal.url || deal.storeUrl || '').toLowerCase();
+  const hostInfo = getGiveawayHostName(deal as Deal);
+  const storeName = getStoreDisplayName(deal.platform || deal.source || 'Store');
+  const instructions = `${deal.instructions || ''} ${deal.description || ''} ${deal.aboutGame || ''} ${Array.isArray(deal.claimSteps) ? deal.claimSteps.join(' ') : ''} ${deal.title || ''}`;
+
+  const requiresSteamLink = /\b(?:link|connect)\b[^.\n]{0,40}\bsteam\b|\bsteam\s+linking\b/i.test(instructions);
+  const mentionsKey = /\b(?:steam|gog|epic|origin|ea|ubisoft)\s+key\b|\bactivate\s+a\s+product\b|\bredeem\s+your\b/i.test(instructions);
+
+  // External key reseller / publisher portal distributing keys for another store (e.g. Fanatical -> Steam key)
+  if (hostInfo.isTaskHost && hostInfo.host) {
+    const targetStore = storeName && storeName.toLowerCase() !== hostInfo.host.toLowerCase() ? storeName : 'Steam';
+    if (requiresSteamLink) {
+      return `Get ${targetStore} key on ${hostInfo.host} · ${targetStore} linking required`;
+    }
+    const isKnownKeyStore = /fanatical|humble bundle|green man gaming|gamesplanet|wingamestore|focus entertainment|indiegala|lenovo|steelseries|alienware/i.test(hostInfo.host);
+    if (mentionsKey || isKnownKeyStore) {
+      return `Get ${targetStore} key on ${hostInfo.host}`;
+    }
+    if (targetUrl.includes('gleam') || targetUrl.includes('givee') || deal.claimMethod === 'tasks' || deal.isEntryRequired) {
+      return `Enter on ${hostInfo.host}`;
+    }
+    return `Claim on ${hostInfo.host}`;
+  }
+
+  if (deal.isEntryRequired || deal.claimMethod === 'tasks') {
+    if (requiresSteamLink) {
+      return `Get ${storeName} key · ${storeName} linking required`;
+    }
+    return `Claim on ${storeName} · Tasks required`;
+  }
+
+  return `Claim on ${storeName}`;
 }
 
 /**
@@ -1786,6 +1857,7 @@ export function extractKeyGiveawayMetadata(deal: Partial<Deal>): {
  */
 export function getArtSourceChain(deal?: Deal | null, format: 'portrait' | 'wide' = 'wide'): string[] {
   if (!deal) return [];
+  if ((deal as any).imageCleared) return [];
   const chain: string[] = [];
   const added = new Set<string>();
 
@@ -1804,6 +1876,13 @@ export function getArtSourceChain(deal?: Deal | null, format: 'portrait' | 'wide
       chain.push(uri);
     }
   };
+
+  // Admin-curated or custom deal thumbnails must take top priority before store heuristics
+  if ((deal as any).hasAdminOverride || (deal as any).isCustomAdmin) {
+    if (deal.resolvedImage) addUri(deal.resolvedImage);
+    if (deal.image) addUri(deal.image);
+    if ((deal as any).coverImage) addUri((deal as any).coverImage);
+  }
 
   // 0. Epic Games: If deal is on Epic Games, prioritize official Epic artwork
   const isEpic = (deal.platform || '').toLowerCase().includes('epic') ||
@@ -2229,6 +2308,70 @@ export function cleanReviewScoreLabel(
   }
   if (!cleaned || /^\d{1,3}\s*%$/.test(cleaned)) return undefined;
   return cleaned;
+}
+
+function storeSlugForDeal(deal: { platform?: string; source?: string; platforms?: string[] }): string {
+  const rawPlat = String(deal?.platform || deal?.source || '').toLowerCase();
+  let s = rawPlat.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20);
+  const hasMobile =
+    Array.isArray(deal?.platforms) &&
+    deal.platforms.some((p) => /mobile|android|ios/i.test(String(p || '')));
+  if (hasMobile && s && !s.includes('mobile') && !s.includes('android') && !s.includes('ios')) {
+    s = `${s}-mobile`.slice(0, 27);
+  }
+  return s;
+}
+
+function idTail(id?: string): string {
+  return String(id || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(-4);
+}
+
+/**
+ * Generates a clean, readable URL slug from a deal title (e.g. "monument-valley-3").
+ * Appends store (and "-mobile" if needed) when multiple deals share the same title,
+ * and a 4-char ID tail if two deals still collide on the exact same title and store.
+ */
+export function getDealSlug(deal: { id?: string; title?: string; platform?: string; source?: string; platforms?: string[] }, allDeals?: Array<{ id?: string; title?: string; platform?: string; source?: string; platforms?: string[] }>): string {
+  const toBase = (t?: string) =>
+    String(t || '')
+      .replace(/^\[[^\]]+\]\s*/g, '')
+      .replace(/^\([^)]+\)\s*/g, '')
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 72);
+
+  const base = toBase(deal?.title);
+  if (!base) return String(deal?.id || '');
+  if (Array.isArray(allDeals)) {
+    const dupes = allDeals.filter((other) => other && other.title && toBase(other.title) === base);
+    if (dupes.length > 1) {
+      const s = storeSlugForDeal(deal);
+      const withStore = s ? `${base}-${s}` : base;
+      const sameStoreDupes = dupes.filter((other) => {
+        const os = storeSlugForDeal(other);
+        return (os ? `${base}-${os}` : base) === withStore;
+      });
+      if (sameStoreDupes.length > 1) {
+        const tail = idTail(deal?.id);
+        return tail ? `${withStore}-${tail}` : withStore;
+      }
+      return withStore;
+    }
+  }
+  return base;
+}
+
+export function matchesDealSlugOrId(deal: { id?: string; title?: string; platform?: string; source?: string } | null | undefined, slugOrId: string, allDeals?: Array<{ id?: string; title?: string; platform?: string; source?: string }>): boolean {
+  if (!deal || !slugOrId) return false;
+  const target = String(slugOrId).trim();
+  if (!target) return false;
+  if (String(deal.id || '') === target) return true;
+  const tLow = target.toLowerCase();
+  if (getDealSlug(deal, allDeals) === tLow) return true;
+  if (getDealSlug(deal) === tLow) return true;
+  return false;
 }
 
 
