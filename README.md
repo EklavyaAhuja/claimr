@@ -161,45 +161,40 @@ https://github.com/user-attachments/assets/306e508d-4030-4f70-a419-179197ef8b14
 <table>
   <tr>
     <td width="72%" valign="top">
-
-<details open>
-  <summary><strong>Android — Native APK (v1.3.0)</strong></summary>
-  <br />
-  <ol>
-    <li>Download <code>claimr-v1.3.0.apk</code> from <a href="https://github.com/EklavyaAhuja/claimr/releases">Releases</a>.</li>
-    <li>Open the APK and tap <strong>Install</strong> <em>(allow installs from your browser if prompted)</em>.</li>
-    <li>Enable notifications for real-time FCM drop alerts.</li>
-  </ol>
-</details>
-
-<details>
-  <summary><strong>iOS — Safari PWA (iOS 16.4+ for Web Push)</strong></summary>
-  <br />
-  <ol>
-    <li>Open <a href="https://claimr-app.vercel.app">claimr-app.vercel.app</a> in Safari.</li>
-    <li>Tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</li>
-    <li>Launch from your home screen and allow notifications.</li>
-  </ol>
-</details>
-
-<details>
-  <summary><strong>Android — Chrome PWA</strong></summary>
-  <br />
-  <ol>
-    <li>Open <a href="https://claimr-app.vercel.app">claimr-app.vercel.app</a> in Chrome.</li>
-    <li>Tap <strong>Install App</strong> (or <code>⋮</code> → <strong>Add to Home screen</strong>).</li>
-  </ol>
-</details>
-
-<details>
-  <summary><strong>Desktop — Chrome / Edge / Brave</strong></summary>
-  <br />
-  <ol>
-    <li>Open <a href="https://claimr-app.vercel.app">claimr-app.vercel.app</a>.</li>
-    <li>Click the <strong>Install</strong> icon in the address bar (or <code>⋮</code> → <strong>Install Claimr</strong>).</li>
-  </ol>
-</details>
-
+      <details open>
+        <summary><strong>Android — Native APK (v1.3.0)</strong></summary>
+        <br />
+        <ol>
+          <li>Download <code>claimr-v1.3.0.apk</code> from <a href="https://github.com/EklavyaAhuja/claimr/releases">Releases</a>.</li>
+          <li>Open the APK and tap <strong>Install</strong> <em>(allow installs from your browser if prompted)</em>.</li>
+          <li>Enable notifications for real-time FCM drop alerts.</li>
+        </ol>
+      </details>
+      <details>
+        <summary><strong>iOS — Safari PWA (iOS 16.4+ for Web Push)</strong></summary>
+        <br />
+        <ol>
+          <li>Open <a href="https://claimr-app.vercel.app">claimr-app.vercel.app</a> in Safari.</li>
+          <li>Tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</li>
+          <li>Launch from your home screen and allow notifications.</li>
+        </ol>
+      </details>
+      <details>
+        <summary><strong>Android — Chrome PWA</strong></summary>
+        <br />
+        <ol>
+          <li>Open <a href="https://claimr-app.vercel.app">claimr-app.vercel.app</a> in Chrome.</li>
+          <li>Tap <strong>Install App</strong> (or <code>⋮</code> → <strong>Add to Home screen</strong>).</li>
+        </ol>
+      </details>
+      <details>
+        <summary><strong>Desktop — Chrome / Edge / Brave</strong></summary>
+        <br />
+        <ol>
+          <li>Open <a href="https://claimr-app.vercel.app">claimr-app.vercel.app</a>.</li>
+          <li>Click the <strong>Install</strong> icon in the address bar (or <code>⋮</code> → <strong>Install Claimr</strong>).</li>
+        </ol>
+      </details>
     </td>
     <td width="28%" align="center" valign="middle">
       <img src="public/claimr-qr.svg" width="144" alt="Scan to open Claimr" />
